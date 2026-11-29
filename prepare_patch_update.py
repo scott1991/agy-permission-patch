@@ -4,6 +4,7 @@ import argparse
 import csv
 import hashlib
 import json
+import re
 import shlex
 import shutil
 import subprocess
@@ -28,7 +29,11 @@ binary.chmod(0o755)
 subprocess.run([sys.executable,str(toolkit/'extract_agy.py'),str(binary),
                 '--out',str(trial/'recovered')],check=True,stdout=subprocess.DEVNULL)
 rows = list(csv.DictReader((trial/'recovered/functions.tsv').open(),delimiter='\t'))
-selected = [r for r in rows if r['name']=='main.init.1' or r['name'].endswith('.handleToolConfirmation') or r['name'].endswith('.MaybeLaunchCLI')]
+# The flag registrar moved between init functions across releases, so collect
+# every main.init candidate and let the review pick the one that declares the
+# skip flag instead of pinning a version-specific suffix.
+init_re = re.compile(r'^main\.init(\.\d+)?$')
+selected = [r for r in rows if init_re.match(r['name']) or r['name'].endswith('.handleToolConfirmation') or r['name'].endswith('.MaybeLaunchCLI')]
 (trial/'targets.json').write_text(json.dumps(selected,indent=2)+'\n')
 caves = []
 for s in segments:
@@ -55,7 +60,7 @@ java = Path('/Users/scott/.sdkman/candidates/java/21.0.9-amzn')
 q = shlex.quote
 (trial/'projects').mkdir()
 (trial/'java-home').mkdir()
-regex = r'.*(main\.init\.1|\.handleToolConfirmation|\.MaybeLaunchCLI)$'
+regex = r'.*(main\.init(\.\d+)?|\.handleToolConfirmation|\.MaybeLaunchCLI)$'
 script = '\n'.join([
     '#!/bin/zsh', 'set -eu',
     'export JAVA_HOME='+q(str(java)), 'export PATH="$JAVA_HOME/bin:$PATH"',

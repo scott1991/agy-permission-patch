@@ -31,10 +31,10 @@ The [agy update workflow](.github/workflows/agy-update.yml) runs on the default 
 This project's patch tooling and releases support Apple Silicon (ARM64). Google also distributes a separate macOS Intel (x86_64) build. [Official Intel build manifest](https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/darwin_amd64.json)
 
 1. The workflow stops after the check if a release already has the same version and upstream archive SHA-512 prefix. A different upstream build with the same version gets a different tag.
-2. For a new build, an Apple Silicon runner runs the offline tests, downloads and verifies the upstream archive, builds the patch with `build-candidate`, and verifies the ad hoc signature. If the deterministic locator stops on a changed semantic pattern, the job asks opencode to propose a recipe from the saved analysis artifacts, then runs `build-candidate --recipe` to validate it with the strict semantic checks and the patcher. A proposal that fails validation stops the job. Only verified builds are published.
+2. For a new build, an Apple Silicon runner runs the offline tests, downloads and verifies the upstream archive, builds the patch with `build-candidate`, and verifies the ad hoc signature. If the deterministic locator stops on a changed semantic pattern, the job asks opencode to propose a recipe from the saved analysis artifacts, then runs `build-candidate --recipe` to validate it with the strict semantic checks and the patcher. A proposal that fails validation stops the job. If the flag registrar or handler target cannot be uniquely located, the job skips the proposal (`target_selection`) and requires full analysis. Only verified builds are published.
 3. The Releases page provides `agy-darwin-arm64.tar.gz`, `SHA256SUMS`, `recipe.verified.json`, `review.md`, and `manifest.json`. Run `shasum -a 256 -c SHA256SUMS` after downloading to verify the files. The manifest records `static-only` validation. Section 4 describes how to test behavior on a local machine where you are signed in.
 
-If a job fails, the diagnose job automatically asks the opencode CLI with the free `opencode/deepseek-v4.1-flash-free` model to summarize job and step statuses in the run summary. The `candidate_failure` output distinguishes `strict_pattern`, `llm_recipe_rejected`, `llm_no_proposal`, and `other`. Edit the [diagnostic prompt](.github/ci/agy-ci-failure.prompt.md) to change what it reports. No credential is needed: opencode uses a public key for `*-free` models, and the step runs with `GITHUB_TOKEN` and `OPENCODE_CONSOLE_TOKEN` unset. The summary step is best effort (`continue-on-error`); the workflow still fails, and release decisions come from the existing validation jobs. [opencode](https://opencode.ai)
+If a job fails, the diagnose job automatically asks the opencode CLI with the free `opencode/deepseek-v4.1-flash-free` model to summarize job and step statuses in the run summary. The `candidate_failure` output distinguishes `target_selection`, `strict_pattern`, `llm_recipe_rejected`, `llm_no_proposal`, and `other`. Edit the [diagnostic prompt](.github/ci/agy-ci-failure.prompt.md) to change what it reports. No credential is needed: opencode uses a public key for `*-free` models, and the step runs with `GITHUB_TOKEN` and `OPENCODE_CONSOLE_TOKEN` unset. The summary step is best effort (`continue-on-error`); the workflow still fails, and release decisions come from the existing validation jobs. [opencode](https://opencode.ai)
 
 To replay just the diagnosis, use **Run workflow** and set `diagnose_run_id` to the ID of a completed failed run from this repository.
 
@@ -60,7 +60,7 @@ export AGY_CASE_DIR="$PWD/updates/<hash>"
 "$AGY_CASE_DIR/analyze.sh"
 ```
 
-The script uses the retained Ghidra installation and Java 21 to decompile `main.init.1`, `handleToolConfirmation`, and `MaybeLaunchCLI`. The results are in `$AGY_CASE_DIR/recovered/analysis/`, the log is in `$AGY_CASE_DIR/ghidra.log`, and `targets.json` contains the function addresses.
+The script uses the retained Ghidra installation and Java 21 to decompile the `main.init` candidates (the flag registrar is whichever one binds `dangerously-skip-permissions`), `handleToolConfirmation`, and `MaybeLaunchCLI`. The results are in `$AGY_CASE_DIR/recovered/analysis/`, the log is in `$AGY_CASE_DIR/ghidra.log`, and `targets.json` contains the function addresses.
 
 The preparer supports little-endian ARM64 Mach-O. The extractor relies on the Go pclntab and moduledata layouts observed in these builds. Changes to the format, function names, or inlining may cause this step to fail or omit targets. Update the analysis tools and verify offsets before continuing.
 
@@ -71,7 +71,7 @@ Locate the relevant logic in the pseudocode and verify it against the original A
 | Recipe field | What to verify in the updated build |
 | --- | --- |
 | `expected_sha256` | SHA-256 of `input/agy`, populated by the preparer |
-| `flag` | Address of the bool bound when `main.init.1` registers `dangerously-skip-permissions` |
+| `flag` | Address of the bool bound when the flag-registrar `main.init` candidate registers `dangerously-skip-permissions` |
 | `site` | Branch insertion point in the shared `handleToolConfirmation` function, before it checks the effective permission mode |
 | `original_hex` | The four original bytes at `site` in the file's little-endian order |
 | `resume` | `site + 4`, where execution resumes after replaying the original instruction when the flag is absent |

@@ -11,6 +11,16 @@ if python3 fast_patch_update.py build-candidate \
 fi
 
 failure=other
+structural_failure=false
+for marker in \
+  'Flag binding not unique' \
+  'No main.init candidates' \
+  'Target functions changed'; do
+  if grep -Fq "$marker" "$candidate_log"; then
+    structural_failure=true
+  fi
+done
+
 pattern_failure=false
 for marker in \
   'Permission-mode pattern changed or ambiguous' \
@@ -23,7 +33,12 @@ for marker in \
   fi
 done
 
-if [[ "$pattern_failure" == true ]]; then
+if [[ "$structural_failure" == true ]]; then
+  # The flag registrar or handler target could not be uniquely located. An
+  # external recipe cannot validate without those targets, so do not spend an
+  # LLM proposal that the strict validator would reject for the same reason.
+  failure=target_selection
+elif [[ "$pattern_failure" == true ]]; then
   failure=strict_pattern
   if bash .github/ci/propose-agy-recipe.sh "$candidate_log"; then
     if python3 fast_patch_update.py build-candidate \

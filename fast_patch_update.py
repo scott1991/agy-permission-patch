@@ -323,17 +323,45 @@ def prepare(source):
     print('After code review: python3 fast_patch_update.py apply --case', case, '--reviewed')
 
 
+def _init_candidates(targets):
+    return [t for t in targets if re.fullmatch(r'main\.init(\.\d+)?', t['name'])]
+
+
+def _flag_registrar(case, binary, targets, complete):
+    # The skip flag is declared by one init function, but that suffix moved
+    # between releases. Try every main.init candidate and keep the unique one
+    # whose disassembly binds the exact flag name to the flag registrar.
+    candidates = _init_candidates(targets)
+    require(candidates, 'No main.init candidates in targets')
+    raw = binary.read_bytes()
+    scratch = case / 'init-candidates'
+    scratch.mkdir(exist_ok=True)
+    found = []
+    for target in candidates:
+        path = scratch / (target['name'].replace('.', '_') + '.disasm')
+        rows = disassemble(binary, target, path, complete=complete)
+        try:
+            find_flag_binding(raw, rows)
+        except ValueError:
+            continue
+        found.append((target, rows, path))
+    require(len(found) == 1, 'Flag binding not unique; use full analysis')
+    target, rows, path = found[0]
+    if complete:
+        verify_disassembly(raw, target, rows)
+    shutil.copyfile(path, case / 'init.disasm')
+    return target, rows
+
+
 def review_snapshot(case, binary, plan, automated=False):
     targets = json.loads((case / 'targets.json').read_text())
-    init = [t for t in targets if t['name'] == 'main.init.1']
+    _init_target, init_rows = _flag_registrar(case, binary, targets, complete=automated)
     handler = [t for t in targets if t['name'].endswith('.handleToolConfirmation')]
-    require(len(init) == len(handler) == 1, 'Target functions changed')
-    init_rows = disassemble(binary, init[0], case / 'init.disasm', complete=automated)
+    require(len(handler) == 1, 'Target functions changed')
     handler_rows = disassemble(binary, handler[0], case / 'confirmation.disasm', complete=automated)
     raw = binary.read_bytes()
     function_names = None
     if automated:
-        verify_disassembly(raw, init[0], init_rows)
         verify_disassembly(raw, handler[0], handler_rows)
         reviewed_names = {FLAG_REGISTRAR, *APPROVAL_CALLS}
         with (case / 'recovered/functions.tsv').open() as stream:
@@ -365,13 +393,11 @@ def patch_and_sign(source, recipe_path, candidate):
 
 def _review_inputs(case, snapshot):
     targets = json.loads((case / 'targets.json').read_text())
-    init = [t for t in targets if t['name'] == 'main.init.1']
+    _init_target, init_rows = _flag_registrar(case, snapshot, targets, complete=True)
     handler = [t for t in targets if t['name'].endswith('.handleToolConfirmation')]
-    require(len(init) == len(handler) == 1, 'Target functions changed')
-    init_rows = disassemble(snapshot, init[0], case / 'init.disasm', complete=True)
+    require(len(handler) == 1, 'Target functions changed')
     handler_rows = disassemble(snapshot, handler[0], case / 'confirmation.disasm', complete=True)
     raw = snapshot.read_bytes()
-    verify_disassembly(raw, init[0], init_rows)
     verify_disassembly(raw, handler[0], handler_rows)
     reviewed_names = {FLAG_REGISTRAR, *APPROVAL_CALLS}
     with (case / 'recovered/functions.tsv').open() as stream:

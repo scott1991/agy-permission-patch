@@ -19,7 +19,7 @@ You are proposing a patch recipe for the macOS ARM64 agy binary so that its
 Read these files in the current directory:
 - analysis-plan.json (source SHA-256, target functions, padding candidates)
 - targets.json (target function address ranges)
-- init.disasm (main.init.1 disassembly)
+- init.disasm (flag-registrar init disassembly)
 - confirmation.disasm (handleToolConfirmation disassembly)
 - recovered/functions.tsv (function name table)
 - failure.log (why the deterministic locator stopped)

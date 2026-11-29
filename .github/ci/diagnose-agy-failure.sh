@@ -23,7 +23,11 @@ if [[ "$run_id" != "$GITHUB_RUN_ID" ]]; then
   if [[ -n "$build_id" ]]; then
     failed_log="$(gh run view "$run_id" --repo "$GITHUB_REPOSITORY" \
       --attempt "$run_attempt" --job "$build_id" --log-failed)"
-    if grep -Fq 'Permission-mode pattern changed or ambiguous' <<< "$failed_log" \
+    if grep -Fq 'Flag binding not unique' <<< "$failed_log" \
+       || grep -Fq 'No main.init candidates' <<< "$failed_log" \
+       || grep -Fq 'Target functions changed' <<< "$failed_log"; then
+      CANDIDATE_FAILURE=target_selection
+    elif grep -Fq 'Permission-mode pattern changed or ambiguous' <<< "$failed_log" \
        || grep -Fq 'Permission-mode prologue changed' <<< "$failed_log" \
        || grep -Fq 'Auto-approve path changed' <<< "$failed_log"; then
       CANDIDATE_FAILURE=strict_pattern
@@ -46,6 +50,8 @@ evidence="$(jq -c --arg tag "$UPSTREAM_TAG" --arg candidate_failure "$CANDIDATE_
     | .name as $job | ([.steps[] | select(.conclusion == "failure") | .name] | join(", ")) as $steps
     | if $steps == "" then "- " + $job else "- " + $job + " / " + $steps end' <<< "$evidence"
   case "$CANDIDATE_FAILURE" in
+    target_selection)
+      printf '\nThe flag registrar or handler target could not be uniquely located; full analysis is required.\n' ;;
     strict_pattern)
       printf '\nThe deterministic locator stopped on a changed semantic pattern.\n' ;;
     llm_recipe_rejected)
