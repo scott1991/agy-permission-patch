@@ -89,6 +89,48 @@ class LocatorTests(unittest.TestCase):
         self.assertEqual(target['address'], hex(base + 0x400))
         self.assertEqual(target['name'], 'renamed.handler')
 
+    def test_global_flag_binding_ignores_the_init_name(self):
+        raw, _plan, init, _handler = fixture()
+        base = init[0][0] - 0x100
+        segments, _ = fast.read_layout(raw)
+        functions = [
+            (base + 0x100, base + 0x140, 'main.init.renamed'),
+            (base + 0x120, base + 0x130, fast.FLAG_REGISTRAR),
+        ]
+        self.assertEqual(fast.find_flag_binding_global(raw, segments, functions), 0x100000700)
+
+    def test_direct_validation_uses_global_flag_binding(self):
+        raw, plan, init, handler = fixture()
+        plan['sha256'] = digest(raw)
+        recipe, _ = fast.locate_recipe(raw, plan, init, handler)
+        base = init[0][0] - 0x100
+        with tempfile.TemporaryDirectory() as tmp:
+            case = Path(tmp)
+            (case / 'recovered').mkdir()
+            binary = case / 'agy'
+            binary.write_bytes(raw)
+            rows = [
+                (base + 0x100, base + 0x140, 'main.init.renamed'),
+                (base + 0x120, base + 0x130, fast.FLAG_REGISTRAR),
+                (handler[0][0], handler[-1][0] + 4, 'renamed.handler'),
+            ]
+            with (case / 'recovered/functions.tsv').open('w') as stream:
+                stream.write('address\tend\tname\n')
+                for start, end, name in rows:
+                    stream.write(f'{hex(start)}\t{hex(end)}\t{name}\n')
+            captured = {}
+
+            def fake_check(plan, handler_rows, function_names, proposed, flag):
+                captured['flag'] = flag
+                captured['handler'] = handler_rows
+                return proposed
+
+            with patch.object(fast, '_check_recipe', side_effect=fake_check), \
+                    patch.object(fast, 'disassemble', return_value=handler):
+                fast.validate_recipe_direct(case, binary, plan, recipe)
+        self.assertEqual(captured['flag'], int(recipe['flag'], 16))
+        self.assertEqual(captured['handler'], handler)
+
     def test_duplicate_site_is_rejected(self):
         raw, plan, init, handler = fixture()
         handler += [(pc + 0x100, word, asm) for pc, word, asm in handler]

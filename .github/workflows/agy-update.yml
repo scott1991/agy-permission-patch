@@ -120,6 +120,7 @@ jobs:
             ${{ runner.temp }}/agy-candidate/targets.json
             ${{ runner.temp }}/agy-candidate/analysis-plan.json
             ${{ runner.temp }}/agy-candidate/failure.log
+            ${{ runner.temp }}/agy-candidate/agy-context.txt
             ${{ runner.temp }}/agy-candidate/*.disasm
           retention-days: 7
           if-no-files-found: ignore

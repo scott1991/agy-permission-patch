@@ -281,13 +281,12 @@ def locate_recipe(raw, plan, init, handler, function_names=None):
     return recipe, '\n'.join(snippet)
 
 
-def validate_recipe(raw, plan, init, handler, function_names, recipe):
+def _check_recipe(plan, handler, function_names, recipe, flag):
     # Gate for externally proposed recipes (including LLM output). The patcher
     # still re-checks bytes, protection, padding and branch ranges; these checks
     # cover the semantic choices that the patcher cannot know.
     require(str(recipe.get('expected_sha256', '')).lower() == plan['sha256'].lower(),
             'Recipe SHA256 mismatch')
-    flag, _ = find_flag_binding(raw, init)
     try:
         proposed_flag = int(str(recipe.get('flag')), 16)
     except ValueError:
@@ -327,6 +326,11 @@ def validate_recipe(raw, plan, init, handler, function_names, recipe):
                             x16_dead_verified=True,
                             note='External proposal validated against the strict semantic checks.')
     return recipe
+
+
+def validate_recipe(raw, plan, init, handler, function_names, recipe):
+    flag, _ = find_flag_binding(raw, init)
+    return _check_recipe(plan, handler, function_names, recipe, flag)
 
 
 def already_installed(target, toolkit=None):
@@ -480,6 +484,64 @@ def _review_targets(case, binary, targets, complete):
     return raw, init_rows, handler_rows
 
 
+def _collect_flag_bindings(raw, segments, functions):
+    registrar = [start for start, _, name in functions if name == FLAG_REGISTRAR]
+    flags = set()
+    if len(registrar) == 1:
+        for call_pc, _start, _end, _name in _scan_direct_callers(raw, segments, functions, registrar[0]):
+            try:
+                flag, _ = find_flag_binding(raw, _read_window(raw, segments, call_pc - 32, 9))
+            except ValueError:
+                continue
+            flags.add(flag)
+    return flags
+
+
+def find_flag_binding_global(raw, segments, functions):
+    # Validate the proposed bool address without assuming which main.init
+    # function registered it. The registrar BL scan is cheap; scan every
+    # function only when that symbol is unavailable or the scan finds nothing.
+    flags = _collect_flag_bindings(raw, segments, functions)
+    if not flags:
+        for start, end, _name in functions:
+            if end - start < 40 or (end - start) % 4:
+                continue
+            try:
+                words = _read_words(raw, segments, start, end)
+            except ValueError:
+                continue
+            rows = [(start + index * 4, word, '') for index, word in enumerate(words)]
+            try:
+                flag, _ = find_flag_binding(raw, rows)
+            except ValueError:
+                continue
+            flags.add(flag)
+    require(len(flags) == 1, 'Flag binding not unique; use full analysis')
+    return flags.pop()
+
+
+def _containing_function(functions, address):
+    for start, end, name in functions:
+        if start <= address < end:
+            return dict(name=name, address=hex(start), end=hex(end))
+    raise ValueError('Recipe address is outside all functions')
+
+
+def validate_recipe_direct(case, binary, plan, recipe):
+    raw = binary.read_bytes()
+    segments, _ = read_layout(raw)
+    functions = _load_function_table(case)
+    flag = find_flag_binding_global(raw, segments, functions)
+    site = int(recipe['site'], 16)
+    target = _containing_function(functions, site)
+    handler = disassemble(binary, target, case / 'confirmation.disasm', complete=True)
+    verify_disassembly(raw, target, handler)
+    reviewed_names = {FLAG_REGISTRAR, *APPROVAL_CALLS}
+    function_names = {start: name for start, _end, name in functions
+                      if name in reviewed_names}
+    return _check_recipe(plan, handler, function_names, recipe, flag)
+
+
 def review_snapshot(case, binary, plan, automated=False):
     targets = json.loads((case / 'targets.json').read_text())
     raw, init_rows, handler_rows = _review_targets(case, binary, targets, complete=automated)
@@ -530,9 +592,14 @@ def build_candidate(source, case, recipe_input=None):
     plan = json.loads((case / 'analysis-plan.json').read_text())
     snapshot = case / 'input/agy'
     if recipe_input:
-        raw, init_rows, handler_rows, function_names = _review_inputs(case, snapshot)
-        recipe = validate_recipe(raw, plan, init_rows, handler_rows, function_names,
-                                 json.loads(Path(recipe_input).read_text()))
+        proposed = json.loads(Path(recipe_input).read_text())
+        try:
+            raw, init_rows, handler_rows, function_names = _review_inputs(case, snapshot)
+        except ValueError as error:
+            print('Deterministic target selection unavailable:', error)
+            recipe = validate_recipe_direct(case, snapshot, plan, proposed)
+        else:
+            recipe = validate_recipe(raw, plan, init_rows, handler_rows, function_names, proposed)
         recipe_path = case / 'recipe.verified.json'
         write_json(recipe_path, recipe)
         (case / 'review.md').write_text(

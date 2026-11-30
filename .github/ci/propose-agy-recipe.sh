@@ -12,6 +12,8 @@ fi
 
 cp "$log" "$case_dir/failure.log" 2>/dev/null || true
 
+python3 "$(dirname -- "${BASH_SOURCE[0]}")/extract-agy-context.py" "$case_dir"
+
 IFS= read -r -d '' prompt <<'PROMPT' || true
 You are proposing a patch recipe for the macOS ARM64 agy binary so that its
 --dangerously-skip-permissions flag auto-approves tool confirmations.
@@ -19,6 +21,7 @@ You are proposing a patch recipe for the macOS ARM64 agy binary so that its
 Read these files in the current directory:
 - analysis-plan.json (source SHA-256, target functions, padding candidates)
 - targets.json (target function address ranges)
+- agy-context.txt (llvm-objdump excerpts around the known target ranges)
 - init.disasm (flag-registrar init disassembly)
 - confirmation.disasm (handleToolConfirmation disassembly)
 - recovered/functions.tsv (function name table)
@@ -33,10 +36,14 @@ Rules:
 - resume: site + 4.
 - approve: address on the auto-approve path that returns "approved" after
   the permission-mode compare.
-- flag: address of the 28-byte "dangerously-skip-permissions" string binding.
+- flag: address of the bool global bound when the registrar registers the
+  28-byte "dangerously-skip-permissions" name (not the string address itself).
 - cave: an address from padding_candidates (at least 24 bytes of zero padding).
 - original_hex: the four little-endian bytes at site, as hex without 0x.
 Addresses are hex strings such as "0x1030f3038".
+The deterministic target selection may have failed. Use agy-context.txt, which
+is generated directly from llvm-objdump, as the authoritative disassembly; it
+lists the registrar address and windows around the relevant calls.
 If you cannot determine a value with confidence, output
 {"error":"reason"} instead of guessing.
 Output only one fenced ```json block. Do not modify any file.

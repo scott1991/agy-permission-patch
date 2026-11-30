@@ -51,7 +51,7 @@ evidence="$(jq -c --arg tag "$UPSTREAM_TAG" --arg candidate_failure "$CANDIDATE_
     | if $steps == "" then "- " + $job else "- " + $job + " / " + $steps end' <<< "$evidence"
   case "$CANDIDATE_FAILURE" in
     target_selection)
-      printf '\nThe flag registrar or handler target could not be uniquely located; full analysis is required.\n' ;;
+      printf '\nThe flag registrar or handler target could not be uniquely located; the lightweight objdump proposal did not produce a validated recipe.\n' ;;
     strict_pattern)
       printf '\nThe deterministic locator stopped on a changed semantic pattern.\n' ;;
     llm_recipe_rejected)

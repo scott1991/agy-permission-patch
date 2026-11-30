@@ -12,6 +12,7 @@ fi
 
 failure=other
 structural_failure=false
+pattern_failure=false
 for marker in \
   'Flag binding not unique' \
   'No main.init candidates' \
@@ -21,7 +22,6 @@ for marker in \
   fi
 done
 
-pattern_failure=false
 for marker in \
   'Permission-mode pattern changed or ambiguous' \
   'Permission-mode prologue changed' \
@@ -33,13 +33,17 @@ for marker in \
   fi
 done
 
-if [[ "$structural_failure" == true ]]; then
-  # The flag registrar or handler target could not be uniquely located. An
-  # external recipe cannot validate without those targets, so do not spend an
-  # LLM proposal that the strict validator would reject for the same reason.
-  failure=target_selection
-elif [[ "$pattern_failure" == true ]]; then
+if [[ "$pattern_failure" == true ]]; then
   failure=strict_pattern
+fi
+if [[ "$structural_failure" == true ]]; then
+  failure=target_selection
+fi
+
+if [[ "$structural_failure" == true || "$pattern_failure" == true ]]; then
+  # Both classes get a lightweight proposal: agy-context.txt supplies
+  # llvm-objdump excerpts around the prepared target ranges, so a structural
+  # miss no longer forces full analysis before the strict validator runs.
   if bash .github/ci/propose-agy-recipe.sh "$candidate_log"; then
     if python3 fast_patch_update.py build-candidate \
         --source "$RUNNER_TEMP/upstream-agy" --out "$case_dir" \
@@ -48,7 +52,7 @@ elif [[ "$pattern_failure" == true ]]; then
       exit 0
     fi
     failure=llm_recipe_rejected
-  else
+  elif [[ "$pattern_failure" == true ]]; then
     failure=llm_no_proposal
   fi
 fi
