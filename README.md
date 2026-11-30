@@ -1,33 +1,50 @@
 # agy static decompilation results
 
-**For the next update, start with** `python3 fast_patch_update.py prepare`. Read the generated `review.md`, then run `python3 fast_patch_update.py apply --case updates/<hash> --reviewed`. The usual flow needs one LLM smoke test and handles backup, installation, and cleanup in one pass. Use the [fast workflow](PATCH-UPDATE.md#start-with-the-fast-workflow) unless the instruction pattern changes and requires a full analysis.
+**For the next update, start with** `python3 fast_patch_update.py prepare`. Read the generated `review.md`, then run `python3 fast_patch_update.py apply --case updates/<hash> --reviewed`. The default apply run performs one headless skip-flag smoke test; add `--extended-tests` for the no-flag and outside-workspace checks. Apply also signs, backs up, installs, verifies, and prunes older tool-created originals in one pass. `prepare` is static and does not run Ghidra or use the network. If static discovery cannot locate the targets, follow the full analysis in the [patch update guide](PATCH-UPDATE.md).
 
-The latest local installation recorded here is the patch for **1.4.2 (build `74935642426b`, October 20, 2026)**. One RunCommand smoke test passed, and the installed binary's SHA-256 and signature were verified. The only original binary backup is `~/.local/bin/agy.original-74935642426b`. See the [local test record](updates/74935642426b/FAST-RESULT.md). Older original backups and verified duplicate binaries were removed. Other backup paths below and in older update directories are historical.
+The currently installed `~/.local/bin/agy` reports **1.5.20** (file timestamp 2026-11-30). `fast_patch_update.py apply` keeps the current version's original as `agy.original-<hash>` and removes older verified originals; manual `agy.backup-<timestamp>` copies are separate. Retained install records, candidates, and review artifacts are under `updates/`.
 
-The earlier patch for **1.3.0 (October 7, 2026)** passed interactive and print mode tests, a read outside the workspace, and a control test without the flag. See the [1.3.0 record](updates/0e895226cb31/README.md). The records for 1.2.17 and 1.2.16 are in `updates/132ef8e1c0cb/` and `updates/7dca095cfc1d/`. The original analysis below and the `patched/` directory document version 1.2.14.
+## Automated release workflow
 
-The analysis of `/Users/scott/.local/bin/agy` recovered a function index, partial CLI pseudocode, and embedded documents and examples. The results cover only part of the executable and do not form a buildable Go project.
+The [agy update workflow](.github/workflows/agy-update.yml) runs on the default branch and builds release assets when the official manifest reports a new version:
 
-The skip-permissions patch for 1.2.14 passed interactive and print mode tests. See the [historical patch report](patched/README.md). The original SHA-256 and decompilation data below refer to that version's original binary. Its backup has been removed.
+- It downloads the macOS ARM64 archive, verifies the manifest SHA-512, runs the offline tests, and calls `build-candidate`.
+- Target discovery scans every direct `BL` to the Go flag registrar (`declareFlag`) and confirms the exact 28-byte `dangerously-skip-permissions` binding. The confirmation handler is found by name or by its unique permission-mode semantics tail.
+- If structural discovery or the strict pattern check fails, CI generates a bounded `llvm-objdump` context (`agy-context.txt`) and asks the free opencode model for a recipe. `build-candidate --recipe` validates that proposal directly against the strict semantic checks before patching and signing.
+- Releases are static-only: the workflow verifies the ad hoc signature and file hashes but does not run a live agy or LLM smoke test. Test behavior locally before relying on a build.
 
-The [patch update guide](PATCH-UPDATE.md) explains how to locate and reapply the patch with `prepare_patch_update.py` and a version-specific JSON recipe.
+See the [patch update guide](PATCH-UPDATE.md) for the exact commands, recipe fields, and failure diagnostics.
+
+## Historical records
+
+The initial analysis below documents **1.2.14**, and its original binary backup has been removed. Later patches are recorded as follows:
+
+- **1.3.0** passed interactive and print mode tests, a read outside the workspace, and a control test without the flag. See the [1.3.0 record](updates/0e895226cb31/README.md).
+- **1.4.2** has a retained [fast result](updates/74935642426b/FAST-RESULT.md).
+- Records for 1.2.17 and 1.2.16 are in `updates/132ef8e1c0cb/` and `updates/7dca095cfc1d/`.
+
+The initial analysis of the then-installed `/Users/scott/.local/bin/agy` recovered a function index, partial CLI pseudocode, and embedded documents and examples. The results cover only part of the executable and do not form a buildable Go project.
+
+The skip-permissions patch for 1.2.14 passed interactive and print mode tests. See the [historical patch report](patched/README.md).
 
 ## Local storage and retained files
 
-During the 1.3.5 update, old binaries and duplicate analysis projects were removed, leaving about 1.5 GB in the local workspace. The file list and sizes are in `updates/ebd71c4db14f/cleanup-receipt.json`. The Ghidra download ZIP and duplicate workflow test output had already been removed. Smaller records and pseudocode remain in `verification/update-workflow-summary/`. Links to these local files require the original workspace.
+Approximate sizes as of 2026-11-30:
 
 | Retained item | Approximate size | Purpose |
 | --- | --- | --- |
 | `tools/ghidra_12.1.4_PUBLIC` | 887 MB | Ghidra with a native ARM64 decompiler for analyzing future versions |
-| `tools/projects` | 298 MB | Main Ghidra project with recovered function labels |
-| `updates` | 277 MB | Patched binary and historical analysis and verification records |
-| `patched` | 12 KB | Historical report and installation details for 1.2.14 |
+| `tools/projects` | 298 MB | Original 1.2.14 Ghidra project with recovered function labels |
+| `updates` | 2.6 GB | Update cases, candidates, and historical analysis and verification records |
 | `recovered` | 26 MB | Function indexes, pseudocode, and embedded documents |
 | `verification` | 224 KB | Test logs, results, and workflow test summaries |
+| `patched` | 12 KB | Historical report and installation details for 1.2.14 |
 
-For a smaller backup, move Ghidra and the main project out of this directory. The analysis workflow needs those tools and the imported original binary to run `analyze.sh`, so keep them available for future analysis and patch relocation.
+For a smaller backup, move Ghidra and the main project out of this directory. New update cases create their own Ghidra project under `updates/<hash>/projects`; the retained original project is `tools/projects/agy.gpr`.
 
-## Executable
+## Executable (1.2.14 analysis)
+
+These values describe the 1.2.14 original used for the initial decompilation, not the currently installed build.
 
 - Format is Mach-O 64-bit for Apple Silicon (ARM64).
 - Size is 187,281,024 bytes.
@@ -35,7 +52,7 @@ For a smaller backup, move Ghidra and the main project out of this directory. Th
 - The binary reports Go build info `go1.28-20260721-RC03 cl/951519500 +3ebc191975 X:fieldtrack,boringcrypto,simd,mapsplitgroup`. This string comes directly from the executable and does not identify a public Go release.
 - The analysis ran without executing agy or modifying the original binary.
 
-## Analysis output
+## Analysis output (1.2.14)
 
 | Output | Contents |
 | --- | --- |
@@ -53,7 +70,7 @@ Decompilation covers `main.*`, `cli/entrypoints`, `cli/printmode`, `cli/modelres
 
 Ghidra produced about 1.85 MB of pseudocode across 335 functions. The Go function index supplied names for 3,235 unnamed direct calls in the pseudocode.
 
-## Embedded content
+## Embedded content (1.2.14)
 
 The 27 documents and example files in `recovered/embedded/assets` include the following groups.
 
@@ -72,39 +89,37 @@ The pseudocode may misrepresent types, arguments, Go multiple return values, and
 
 ## Reproduce the extraction
 
-Run the following from the project directory.
+The current flow creates a per-version case and a matching `analyze.sh`:
+
+```sh
+python3 fast_patch_update.py prepare --source /path/to/agy
+# or: python3 prepare_patch_update.py --source /path/to/agy --out updates/<hash>
+updates/<hash>/analyze.sh
+```
+
+`prepare_patch_update.py` extracts the function table with `extract_agy.py` and invokes the retained Ghidra installation with `ExportAgy.java <case> <name-regex> recovered/analysis`. The decompiled functions are written to `updates/<hash>/recovered/analysis/`; the log is `updates/<hash>/ghidra.log`.
+
+For the original 1.2.14 raw extraction, the lower-level commands are:
 
 ```sh
 python3 extract_agy.py
 python3 extract_embedded.py
 ```
 
-The Ghidra project is stored at `tools/projects/agy.gpr`. The analysis used [Ghidra 12.1.4](https://github.com/NationalSecurityAgency/ghidra) with a native ARM64 decompiler built locally. The tools are in `tools/`, and the analysis log is at `tools/ghidra-analysis.log`.
-
-To export the pseudocode again, run the following commands.
-
-```sh
-JAVA_HOME=/Users/scott/.sdkman/candidates/java/21.0.9-amzn \
-PATH=/Users/scott/.sdkman/candidates/java/21.0.9-amzn/bin:$PATH \
-JAVA_TOOL_OPTIONS="-Duser.home=$PWD/tools/java-home" \
-tools/ghidra_12.1.4_PUBLIC/support/analyzeHeadless tools/projects agy \
-  -process agy -noanalysis -scriptPath "$PWD" \
-  -postScript ExportAgy.java "$PWD" -max-cpu 4
-python3 annotate_pseudocode.py
-```
-
-These commands use the retained Ghidra project and a local Java installation. `ExportAgy.java` defines which functions to export and how to write the output.
+The retained 1.2.14 Ghidra project is `tools/projects/agy.gpr`; its analysis log is `tools/ghidra-analysis.log`.
 
 ## Release Usage
 
-Close all agy sessions, then run the following in a writable directory.
+Close all agy sessions, then run the following in a writable directory. The release also provides `SHA256SUMS`, `manifest.json`, `recipe.verified.json`, and `review.md`.
 
 ```sh
-curl -fsSL -o agy-darwin-arm64.tar.gz \
-  https://github.com/scott1991/agy-permission-patch/releases/latest/download/agy-darwin-arm64.tar.gz &&
-  tar -xzf agy-darwin-arm64.tar.gz &&
-  codesign --verify --strict ./agy &&
-  cp -p ~/.local/bin/agy ~/.local/bin/agy.backup-$(date +%Y%m%d-%H%M%S) &&
-  install -m 755 ./agy ~/.local/bin/agy &&
-  ~/.local/bin/agy --help
+base=https://github.com/scott1991/agy-permission-patch/releases/latest/download &&
+curl -fsSL -o agy-darwin-arm64.tar.gz "$base/agy-darwin-arm64.tar.gz" &&
+curl -fsSL -o SHA256SUMS "$base/SHA256SUMS" &&
+grep ' agy-darwin-arm64.tar.gz$' SHA256SUMS | shasum -a 256 -c - &&
+tar -xzf agy-darwin-arm64.tar.gz &&
+codesign --verify --strict ./agy &&
+cp -p ~/.local/bin/agy ~/.local/bin/agy.backup-$(date +%Y%m%d-%H%M%S) &&
+install -m 755 ./agy ~/.local/bin/agy &&
+~/.local/bin/agy --help
 ```
