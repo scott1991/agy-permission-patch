@@ -19,13 +19,15 @@ See the [patch update guide](PATCH-UPDATE.md) for the exact commands, recipe fie
 
 The initial analysis below documents **1.2.14**, and its original binary backup has been removed. Later patches are recorded as follows:
 
-- **1.3.0** passed interactive and print mode tests, a read outside the workspace, and a control test without the flag. See the [1.3.0 record](updates/0e895226cb31/README.md).
-- **1.4.2** has a retained [fast result](updates/74935642426b/FAST-RESULT.md).
+- **1.3.0** passed interactive and print mode tests, a read outside the workspace, and a control test without the flag. See `updates/0e895226cb31/README.md`.
+- **1.4.2** has a retained fast result at `updates/74935642426b/FAST-RESULT.md`.
 - Records for 1.2.17 and 1.2.16 are in `updates/132ef8e1c0cb/` and `updates/7dca095cfc1d/`.
+
+These records, along with `recovered/`, `patched/`, `verification/`, and `tools/`, are local artifacts excluded from Git by `.gitignore`; the paths exist only in a workspace that contains them.
 
 The initial analysis of the then-installed `/Users/scott/.local/bin/agy` recovered a function index, partial CLI pseudocode, and embedded documents and examples. The results cover only part of the executable and do not form a buildable Go project.
 
-The skip-permissions patch for 1.2.14 passed interactive and print mode tests. See the [historical patch report](patched/README.md).
+The skip-permissions patch for 1.2.14 passed interactive and print mode tests. See `patched/README.md`.
 
 ## Local storage and retained files
 
@@ -54,17 +56,19 @@ These values describe the 1.2.14 original used for the initial decompilation, no
 
 ## Analysis output (1.2.14)
 
+These outputs live under `recovered/`, which is excluded from Git; the paths below are relative to the workspace root.
+
 | Output | Contents |
 | --- | --- |
-| [CLI entry point](recovered/decompiled/0x102696e10_main_main.c) | Decompiled C-like pseudocode for `main.main` |
-| [Decompilation index](recovered/decompiled/index.tsv) | Addresses, original Go names, and pseudocode files for 335 functions |
-| [All functions](recovered/functions.tsv) | Addresses and lengths for 151,297 Go functions |
-| [CLI functions](recovered/app_functions.tsv) | 5,285 functions under `main` and `third_party/jetski/cli` |
-| [Source file paths](recovered/source_files.txt) | 6,237 original source paths recovered as names |
-| [CLI source paths](recovered/app_source_files.txt) | 384 CLI source paths |
-| [Embedded file index](recovered/embedded_manifest.json) | Source offsets, lengths, SHA-256 hashes, and descriptors for 305 files |
-| [Validation record](recovered/validation.json) | Output counts and parsing exceptions in the original lexer XML |
-| [Executable metadata](recovered/metadata.json) | Mach-O sections, Go build info, and SHA-256 |
+| `recovered/decompiled/0x102696e10_main_main.c` | Decompiled C-like pseudocode for `main.main` |
+| `recovered/decompiled/index.tsv` | Addresses, original Go names, and pseudocode files for 335 functions |
+| `recovered/functions.tsv` | Addresses and lengths for 151,297 Go functions |
+| `recovered/app_functions.tsv` | 5,285 functions under `main` and `third_party/jetski/cli` |
+| `recovered/source_files.txt` | 6,237 original source paths recovered as names |
+| `recovered/app_source_files.txt` | 384 CLI source paths |
+| `recovered/embedded_manifest.json` | Source offsets, lengths, SHA-256 hashes, and descriptors for 305 files |
+| `recovered/validation.json` | Output counts and parsing exceptions in the original lexer XML |
+| `recovered/metadata.json` | Mach-O sections, Go build info, and SHA-256 |
 
 Decompilation covers `main.*`, `cli/entrypoints`, `cli/printmode`, `cli/modelresolver`, and `cli/remotecontrol`. It includes functions for MCP add/remove/list, daemon start/stop/status, CLI settings, model backend selection, headless execution, and remote control. The other modules are indexed and only partially decompiled.
 
