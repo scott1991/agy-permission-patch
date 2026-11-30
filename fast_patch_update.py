@@ -113,12 +113,49 @@ def direct_call_name(row, function_names):
     return function_names.get(pc + displacement * 4)
 
 
+def _bitmask_value(n, imms, immr, sf):
+    combined = ((n & 1) << 6) | ((~imms) & 0x3f)
+    if combined == 0:
+        return None
+    length = combined.bit_length() - 1
+    if length < 1:
+        return None
+    levels = (1 << length) - 1
+    s, r = imms & levels, immr & levels
+    if s == levels:
+        return None
+    esize = 1 << length
+    mask = (1 << esize) - 1
+    element = (1 << (s + 1)) - 1
+    element = (((element >> r) | (element << (esize - r))) & mask) if r else element & mask
+    value = 0
+    for shift in range(0, 64, esize):
+        value |= element << shift
+    return value if sf else value & 0xffffffff
+
+
+def _writes_constant(word, register, value):
+    """True when one MOVZ/ORR-immediate writes the exact constant to a register."""
+    if word & 0x1f != register:
+        return False
+    sf = word >> 31
+    opc = (word >> 29) & 3
+    if opc == 1 and (word >> 23) & 0x3f == 0x24:      # ORR (immediate)
+        if (word >> 5) & 0x1f != 31:                  # must be the MOV alias (Rn=zr)
+            return False
+        return _bitmask_value((word >> 22) & 1, (word >> 10) & 0x3f,
+                              (word >> 16) & 0x3f, sf) == value
+    if opc == 2 and (word >> 23) & 0x3f == 0x25:      # MOVZ
+        return (((word >> 5) & 0xffff) << (((word >> 21) & 3) * 16)) == value
+    return False
+
+
 def find_flag_binding(raw, init):
     segments, _ = read_layout(raw)
     binding = []
     words = [row[1] for row in init]
     for index in range(len(words) - 8):
-        if words[index + 4] not in (0xb27e0be4, 0xd2800384):
+        if not _writes_constant(words[index + 4], 4, 28):
             continue  # x4 = 28, the exact flag name length
         try:
             flag = pair_address(words, index, init[index][0], 2)
@@ -327,42 +364,127 @@ def _init_candidates(targets):
     return [t for t in targets if re.fullmatch(r'main\.init(\.\d+)?', t['name'])]
 
 
-def _flag_registrar(case, binary, targets, complete):
-    # The skip flag is declared by one init function, but that suffix moved
-    # between releases. Try every main.init candidate and keep the unique one
-    # whose disassembly binds the exact flag name to the flag registrar.
-    candidates = _init_candidates(targets)
-    require(candidates, 'No main.init candidates in targets')
-    raw = binary.read_bytes()
-    scratch = case / 'init-candidates'
-    scratch.mkdir(exist_ok=True)
-    found = []
-    for target in candidates:
-        path = scratch / (target['name'].replace('.', '_') + '.disasm')
-        rows = disassemble(binary, target, path, complete=complete)
+def _load_function_table(case):
+    rows = []
+    with (case / 'recovered/functions.tsv').open() as stream:
+        for row in csv.DictReader(stream, delimiter='\t'):
+            rows.append((int(row['address'], 16), int(row['end'], 16), row['name']))
+    rows.sort()
+    return rows
+
+
+def _read_words(raw, segments, start, end):
+    length = end - start
+    require(length >= 4 and length % 4 == 0, 'Function range is not word-aligned')
+    offset = locate(segments, start, length, 4)
+    return memoryview(raw)[offset:offset + length].cast('I')
+
+
+def _scan_direct_callers(raw, segments, functions, target):
+    # Match a BL to one address by decoding the encoded displacement instead of
+    # disassembling every function, which keeps discovery static and fast.
+    hits = []
+    for start, end, name in functions:
+        if end - start < 4 or (end - start) % 4:
+            continue
         try:
-            find_flag_binding(raw, rows)
+            words = _read_words(raw, segments, start, end)
         except ValueError:
             continue
-        found.append((target, rows, path))
+        for index, word in enumerate(words):
+            if word & 0xfc000000 != 0x94000000:
+                continue
+            displacement = word & 0x03ffffff
+            if displacement & (1 << 25):
+                displacement -= 1 << 26
+            if start + index * 4 + displacement * 4 == target:
+                hits.append((start + index * 4, start, end, name))
+    return hits
+
+
+def _read_window(raw, segments, start, count):
+    offset = locate(segments, start, count * 4, 4)
+    words = struct.unpack_from(f'<{count}I', raw, offset)
+    return [(start + index * 4, word, '') for index, word in enumerate(words)]
+
+
+def _flag_registrar(case, binary, raw, segments, functions, targets, complete):
+    # The skip flag is registered by exactly one direct call to the Go flag
+    # registrar. Find that call by its BL target, then confirm the exact
+    # 28-byte flag name; the declaring function is no longer assumed to be a
+    # particular main.init suffix. Fall back to the prepared init targets when
+    # the registrar symbol is unavailable.
+    scratch = case / 'init-candidates'
+    scratch.mkdir(exist_ok=True)
+    registrar = [start for start, _, name in functions if name == FLAG_REGISTRAR]
+    found = []
+    if len(registrar) == 1:
+        for call_pc, start, end, name in _scan_direct_callers(raw, segments, functions, registrar[0]):
+            try:
+                find_flag_binding(raw, _read_window(raw, segments, call_pc - 32, 9))
+            except ValueError:
+                continue
+            found.append(dict(name=name, address=hex(start), end=hex(end)))
+    if not found:
+        for target in _init_candidates(targets):
+            path = scratch / (target['name'].replace('.', '_') + '.disasm')
+            try:
+                find_flag_binding(raw, disassemble(binary, target, path, complete=complete))
+            except ValueError:
+                continue
+            found.append(target)
     require(len(found) == 1, 'Flag binding not unique; use full analysis')
-    target, rows, path = found[0]
+    target = found[0]
+    path = scratch / (target['name'].replace('.', '_') + '.disasm')
+    rows = disassemble(binary, target, path, complete=complete)
+    find_flag_binding(raw, rows)
     if complete:
         verify_disassembly(raw, target, rows)
     shutil.copyfile(path, case / 'init.disasm')
     return target, rows
 
 
+def _handler_target(targets, raw, segments, functions):
+    named = [t for t in targets if t['name'].endswith('.handleToolConfirmation')]
+    if len(named) == 1:
+        return named[0]
+    # The function name changed, so find the unique function that still
+    # contains the reviewed permission-mode tail.
+    suffix = tuple(MODE_CHECK[3:])
+    matches = []
+    for start, end, name in functions:
+        if end - start < 4 * len(suffix) or (end - start) % 4:
+            continue
+        try:
+            words = _read_words(raw, segments, start, end)
+        except ValueError:
+            continue
+        for index, word in enumerate(words):
+            if word == suffix[0] and index + len(suffix) <= len(words) \
+                    and tuple(words[index:index + len(suffix)]) == suffix:
+                matches.append(dict(name=name, address=hex(start), end=hex(end)))
+                break
+    require(len(matches) == 1, 'Target functions changed')
+    return matches[0]
+
+
+def _review_targets(case, binary, targets, complete):
+    raw = binary.read_bytes()
+    segments, _ = read_layout(raw)
+    functions = _load_function_table(case)
+    _, init_rows = _flag_registrar(case, binary, raw, segments, functions, targets, complete)
+    handler = _handler_target(targets, raw, segments, functions)
+    handler_rows = disassemble(binary, handler, case / 'confirmation.disasm', complete=complete)
+    if complete:
+        verify_disassembly(raw, handler, handler_rows)
+    return raw, init_rows, handler_rows
+
+
 def review_snapshot(case, binary, plan, automated=False):
     targets = json.loads((case / 'targets.json').read_text())
-    _init_target, init_rows = _flag_registrar(case, binary, targets, complete=automated)
-    handler = [t for t in targets if t['name'].endswith('.handleToolConfirmation')]
-    require(len(handler) == 1, 'Target functions changed')
-    handler_rows = disassemble(binary, handler[0], case / 'confirmation.disasm', complete=automated)
-    raw = binary.read_bytes()
+    raw, init_rows, handler_rows = _review_targets(case, binary, targets, complete=automated)
     function_names = None
     if automated:
-        verify_disassembly(raw, handler[0], handler_rows)
         reviewed_names = {FLAG_REGISTRAR, *APPROVAL_CALLS}
         with (case / 'recovered/functions.tsv').open() as stream:
             function_names = {int(row['address'], 16): row['name']
@@ -393,12 +515,7 @@ def patch_and_sign(source, recipe_path, candidate):
 
 def _review_inputs(case, snapshot):
     targets = json.loads((case / 'targets.json').read_text())
-    _init_target, init_rows = _flag_registrar(case, snapshot, targets, complete=True)
-    handler = [t for t in targets if t['name'].endswith('.handleToolConfirmation')]
-    require(len(handler) == 1, 'Target functions changed')
-    handler_rows = disassemble(snapshot, handler[0], case / 'confirmation.disasm', complete=True)
-    raw = snapshot.read_bytes()
-    verify_disassembly(raw, handler[0], handler_rows)
+    raw, init_rows, handler_rows = _review_targets(case, snapshot, targets, complete=True)
     reviewed_names = {FLAG_REGISTRAR, *APPROVAL_CALLS}
     with (case / 'recovered/functions.tsv').open() as stream:
         function_names = {int(row['address'], 16): row['name']

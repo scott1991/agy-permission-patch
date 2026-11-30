@@ -60,7 +60,7 @@ export AGY_CASE_DIR="$PWD/updates/<hash>"
 "$AGY_CASE_DIR/analyze.sh"
 ```
 
-The script uses the retained Ghidra installation and Java 21 to decompile the `main.init` candidates (the flag registrar is whichever one binds `dangerously-skip-permissions`), `handleToolConfirmation`, and `MaybeLaunchCLI`. The results are in `$AGY_CASE_DIR/recovered/analysis/`, the log is in `$AGY_CASE_DIR/ghidra.log`, and `targets.json` contains the function addresses.
+The script uses the retained Ghidra installation and Java 21 to decompile the `main.init` candidates, `handleToolConfirmation`, and `MaybeLaunchCLI`. The results are in `$AGY_CASE_DIR/recovered/analysis/`, the log is in `$AGY_CASE_DIR/ghidra.log`, and `targets.json` contains the function addresses. Automatic discovery does not depend on the `main.init` suffix: it scans every direct BL to the Go flag registrar (`declareFlag`) and keeps the call that binds `dangerously-skip-permissions`, falling back to the `main.init` candidates only when that symbol is unavailable or ambiguous.
 
 The preparer supports little-endian ARM64 Mach-O. The extractor relies on the Go pclntab and moduledata layouts observed in these builds. Changes to the format, function names, or inlining may cause this step to fail or omit targets. Update the analysis tools and verify offsets before continuing.
 
@@ -71,8 +71,8 @@ Locate the relevant logic in the pseudocode and verify it against the original A
 | Recipe field | What to verify in the updated build |
 | --- | --- |
 | `expected_sha256` | SHA-256 of `input/agy`, populated by the preparer |
-| `flag` | Address of the bool bound when the flag-registrar `main.init` candidate registers `dangerously-skip-permissions` |
-| `site` | Branch insertion point in the shared `handleToolConfirmation` function, before it checks the effective permission mode |
+| `flag` | Address of the bool bound by the unique call to the Go flag registrar that registers `dangerously-skip-permissions` |
+| `site` | Branch insertion point in the shared `handleToolConfirmation` function, before it checks the effective permission mode (if the symbol name changes, the unique function containing the reviewed permission-mode tail is used) |
 | `original_hex` | The four original bytes at `site` in the file's little-endian order |
 | `resume` | `site + 4`, where execution resumes after replaying the original instruction when the flag is absent |
 | `approve` | Entry to the existing `always-proceed` branch in the same function, before that branch initializes and configures its objects |

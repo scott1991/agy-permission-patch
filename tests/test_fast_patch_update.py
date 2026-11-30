@@ -66,6 +66,29 @@ class LocatorTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Flag binding'):
             fast.locate_recipe(raw, plan, init, handler)
 
+    def test_mov_encodings_for_the_flag_length_are_accepted(self):
+        self.assertTrue(fast._writes_constant(0xb27e0be4, 4, 28))  # orr x4, xzr, #28
+        self.assertTrue(fast._writes_constant(0xd2800384, 4, 28))  # movz x4, #28
+        self.assertTrue(fast._writes_constant(0x52800384, 4, 28))  # movz w4, #28
+        self.assertFalse(fast._writes_constant(0xb27e0be4, 4, 27))
+        self.assertFalse(fast._writes_constant(0xd2800384, 5, 28))
+
+    def test_movz_w_flag_length_relocates(self):
+        raw, plan, init, handler = fixture()
+        pc, _word, asm = init[4]
+        init[4] = (pc, 0x52800384, asm)  # movz w4, #28
+        recipe, _ = fast.locate_recipe(raw, plan, init, handler)
+        self.assertEqual(int(recipe['flag'], 16), 0x100000700)
+
+    def test_handler_falls_back_to_semantic_tail(self):
+        raw, _plan, _init, handler = fixture()
+        base = handler[0][0] - 0x400
+        segments, _ = fast.read_layout(raw)
+        functions = [(base + 0x400, base + 0x400 + len(handler) * 4, 'renamed.handler')]
+        target = fast._handler_target([], raw, segments, functions)
+        self.assertEqual(target['address'], hex(base + 0x400))
+        self.assertEqual(target['name'], 'renamed.handler')
+
     def test_duplicate_site_is_rejected(self):
         raw, plan, init, handler = fixture()
         handler += [(pc + 0x100, word, asm) for pc, word, asm in handler]
