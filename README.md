@@ -1,8 +1,8 @@
-# agy static decompilation results
+# agy skip-permissions patch
 
 **For the next update, start with** `python3 fast_patch_update.py prepare`. Read the generated `review.md`, then run `python3 fast_patch_update.py apply --case updates/<hash> --reviewed`. The default apply run performs one headless skip-flag smoke test; add `--extended-tests` for the no-flag and outside-workspace checks. Apply also signs, backs up, installs, verifies, and prunes older tool-created originals in one pass. `prepare` is static and does not run Ghidra or use the network. If static discovery cannot locate the targets, follow the full analysis in the [patch update guide](PATCH-UPDATE.md).
 
-The currently installed `~/.local/bin/agy` reports **1.5.20** (file timestamp 2026-11-30). `fast_patch_update.py apply` keeps the current version's original as `agy.original-<hash>` and removes older verified originals; manual `agy.backup-<timestamp>` copies are separate. Retained install records, candidates, and review artifacts are under `updates/`.
+The currently installed `~/.local/bin/agy` reports **1.5.20** (file timestamp 2026-11-30). No local update case records that build; the newest retained case is 1.5.14. The tool-created original is `agy.original-e8c2959bf474` (1.5.14), while `agy.backup-*` files are manual copies (1.5.14 and 1.5.18). `fast_patch_update.py apply` keeps the prepared version's original as `agy.original-<hash>` and prunes older tool-created originals. Retained install records, candidates, and review artifacts are under `updates/`.
 
 ## Automated release workflow
 
@@ -17,10 +17,11 @@ See the [patch update guide](PATCH-UPDATE.md) for the exact commands, recipe fie
 
 ## Historical records
 
-The initial analysis below documents **1.2.14**, and its original binary backup has been removed. Later patches are recorded as follows:
+The initial analysis below documents **1.2.14**, and its original binary backup has been removed. Later patches are recorded per version in `updates/<hash>/`:
 
+- **1.5.14** is the newest retained case (`updates/e8c2959bf474/FAST-RESULT.md`). Cases for 1.5.0, 1.5.3, 1.5.4, and 1.5.5 are also retained.
 - **1.3.0** passed interactive and print mode tests, a read outside the workspace, and a control test without the flag. See `updates/0e895226cb31/README.md`.
-- **1.4.2** has a retained fast result at `updates/74935642426b/FAST-RESULT.md`.
+- **1.4.2** has a retained fast result at `updates/74935642426b/FAST-RESULT.md`; 1.4.9, 1.4.10, and 1.4.12 cases are also present.
 - Records for 1.2.17 and 1.2.16 are in `updates/132ef8e1c0cb/` and `updates/7dca095cfc1d/`.
 
 These records, along with `recovered/`, `patched/`, `verification/`, and `tools/`, are local artifacts excluded from Git by `.gitignore`; the paths exist only in a workspace that contains them.
@@ -112,7 +113,7 @@ python3 extract_embedded.py
 
 The retained 1.2.14 Ghidra project is `tools/projects/agy.gpr`; its analysis log is `tools/ghidra-analysis.log`.
 
-## Release Usage
+## Release usage
 
 Close all agy sessions, then run the following in a writable directory. The release also provides `SHA256SUMS`, `manifest.json`, `recipe.verified.json`, and `review.md`.
 
