@@ -119,7 +119,7 @@ Close all agy sessions, then run the following in a writable directory. The rele
 
 ```sh
 base=https://github.com/scott1991/agy-permission-patch/releases/latest/download &&
-curl -fsSL -o agy-darwin-arm64.tar.gz "$base/agy-darwin-arm64.tar.gz" &&
+curl -fSL -o agy-darwin-arm64.tar.gz "$base/agy-darwin-arm64.tar.gz" &&
 curl -fsSL -o SHA256SUMS "$base/SHA256SUMS" &&
 grep ' agy-darwin-arm64.tar.gz$' SHA256SUMS | shasum -a 256 -c - &&
 tar -xzf agy-darwin-arm64.tar.gz &&
