@@ -22,14 +22,16 @@ from patch_skip_permissions import locate, read_layout
 ROOT = Path(__file__).resolve().parent
 DEFAULT_TARGET = Path('/Users/scott/.local/bin/agy')
 OBJDUMP = Path('/opt/homebrew/opt/llvm/bin/llvm-objdump')
-# Reviewed 1.3.5 permission-mode check, including all relative branch offsets.
+# Reviewed permission-mode check through agy 1.5.31, including all relative
+# branch offsets. The 1.5.29 layout shifted the four exit branches by 0x40 (still
+# b.ne to the shared exit); re-check those targets before editing this pattern.
 # No absolute code/data addresses occur in this block. Do not relax this pattern
 # to make a changed release pass; review that release through the full workflow.
 MODE_CHECK = tuple(int(word, 16) for word in '''
 f9400003 a9439464 a94f9863 b5000066 aa0503e6 aa0403e3 f10038df
-54000cc1 f9400064 d28d8c25 f2ac2ee5 f2ce6f25 f2ee05a5 eb05009f
-54000be1 b9400864 d28dee45 f2acac65 6b05009f 54000b41 79401863
-d28c8ca4 6b04007f 54000ac1 b27b03e0
+54000d01 f9400064 d28d8c25 f2ac2ee5 f2ce6f25 f2ee05a5 eb05009f
+54000c21 b9400864 d28dee45 f2acac65 6b05009f 54000b81 79401863
+d28c8ca4 6b04007f 54000b01 b27b03e0
 '''.split())
 FLAG_REGISTRAR = 'google3/base/go/flag.(*FlagSet).declareFlag'
 APPROVAL_CALLS = (
@@ -38,11 +40,12 @@ APPROVAL_CALLS = (
     'runtime.gcWriteBarrier2', 'google3/base/go/log.ctxlogf',
 )
 # The reviewed path from allocation to the auto-approval log, including
-# the two forward branches around Go's write barriers.
+# the two forward branches around Go's write barriers. agy 1.5.29 dropped the
+# alignment nop after the second write barrier; re-check the calls before editing.
 APPROVAL_MNEMONICS = '''
 orr adrp add orr bl str ldr ldp bl adrp add ldr str adrp ldr cbz ldr bl
-stp str ldr ldr bl adrp add ldr str adrp ldr cbz ldr bl stp str nop mov
-mov orr mov mov mov adrp add orr mov mov bl
+stp str ldr ldr bl adrp add ldr str adrp ldr cbz ldr bl stp str mov mov
+orr mov mov mov adrp add orr mov mov bl
 '''.split()
 
 
