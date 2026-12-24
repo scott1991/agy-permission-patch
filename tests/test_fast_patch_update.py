@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -34,7 +35,11 @@ def fixture(base=0x100000000):
     init_words = (pair(base + 0x100, base + 0x700, 2)
                   + pair(base + 0x108, base + 0x200, 3)
                   + [0xb27e0be4, 0xd503201f, 0xd503201f, 0xd503201f, 0x94000000])
-    handler_words = list(fast.MODE_CHECK) + pair(base + 0x400 + len(fast.MODE_CHECK) * 4, base + 0x300, 6)
+    handler_words = list(fast.MODE_CHECK)
+    kind, offset = fast._direct_branch(handler_words[-1])
+    approve_index = len(fast.MODE_CHECK) - 1 + offset // 4
+    handler_words += [0xd503201f] * (approve_index + 1 - len(handler_words))
+    handler_words += pair(base + 0x400 + len(handler_words) * 4, base + 0x300, 6)
     handler_words += [0xd503201f] * 6
     init = [(base + 0x100 + i * 4, word, 'test') for i, word in enumerate(init_words)]
     handler = [(base + 0x400 + i * 4, word, 'test') for i, word in enumerate(handler_words)]
@@ -48,9 +53,11 @@ class LocatorTests(unittest.TestCase):
     def test_relocates_instead_of_reusing_absolute_addresses(self):
         for base in (0x100000000, 0x200008000):
             recipe, _ = fast.locate_recipe(*fixture(base))
+            kind, offset = fast._direct_branch(fast.MODE_CHECK[-1])
+            approve_index = len(fast.MODE_CHECK) - 1 + offset // 4
             self.assertEqual(int(recipe['flag'], 16), base + 0x700)
             self.assertEqual(int(recipe['site'], 16), base + 0x400)
-            self.assertEqual(int(recipe['approve'], 16), base + 0x460)
+            self.assertEqual(int(recipe['approve'], 16), base + 0x400 + approve_index * 4)
             self.assertFalse(recipe['review']['approve_branch_verified'])
 
     def test_changed_permission_branch_is_rejected(self):
@@ -142,6 +149,34 @@ class LocatorTests(unittest.TestCase):
         pc, word, _ = handler[-1]
         handler[-1] = (pc, word, 'mov x0, x16')
         with self.assertRaisesRegex(ValueError, 'x16 use'):
+            fast.locate_recipe(raw, plan, init, handler)
+
+    def test_scratch_register_reload_before_read_is_allowed(self):
+        raw, plan, init, handler = fixture()
+        pc, _, _ = handler[-2]
+        handler[-2] = (pc, 0xa94f43e5, 'ldp x5, x16, [sp, #0xf0]')
+        pc, _, _ = handler[-1]
+        handler[-1] = (pc, 0xaa1003e6, 'mov x6, x16')
+        fast.locate_recipe(raw, plan, init, handler)
+
+    def test_relay_is_selected_when_main_cave_is_out_of_direct_range(self):
+        raw, _plan, init, handler = fixture()
+        base = init[0][0] - 0x100
+        plan = {'padding_candidates': [
+            {'address': hex(base + 0x9000000), 'available_bytes': 6512},
+            {'address': hex(base + 0xf00), 'available_bytes': 16},
+        ]}
+        recipe, _ = fast.locate_recipe(raw, plan, init, handler)
+        self.assertEqual(int(recipe['cave'], 16), base + 0x9000000)
+        self.assertEqual(int(recipe['relay'], 16), base + 0xf00)
+
+    def test_out_of_range_cave_without_relay_is_rejected(self):
+        raw, _plan, init, handler = fixture()
+        base = init[0][0] - 0x100
+        plan = {'padding_candidates': [
+            {'address': hex(base + 0x9000000), 'available_bytes': 6512},
+        ]}
+        with self.assertRaisesRegex(ValueError, 'No executable padding within branch range'):
             fast.locate_recipe(raw, plan, init, handler)
 
     def test_automated_review_requires_the_flag_registrar(self):
@@ -288,9 +323,11 @@ class DerivationTests(unittest.TestCase):
         pc, _, asm = handler[2]
         handler[2] = (pc, 0xa94f1863, asm)  # moved ldp offset
         recipe, _ = fast.locate_recipe(raw, plan, init, handler)
+        tail = handler[len(fast.MODE_CHECK) - 1]
+        kind, offset = fast._direct_branch(tail[1])
         self.assertEqual(int(recipe['site'], 16), handler[0][0])
         self.assertEqual(recipe['original_hex'], '030840f9')
-        self.assertEqual(int(recipe['approve'], 16), handler[len(fast.MODE_CHECK) - 1][0])
+        self.assertEqual(int(recipe['approve'], 16), tail[0] + offset)
 
     def test_derivation_rejects_changed_semantic_tail(self):
         raw, plan, init, handler = fixture()
@@ -321,6 +358,42 @@ class DerivationTests(unittest.TestCase):
         recipe['site'] = hex(int(recipe['site'], 16) + 4)
         with self.assertRaisesRegex(ValueError, 'site'):
             fast.validate_recipe(raw, plan, init, handler, {}, recipe)
+
+
+class PatchTests(unittest.TestCase):
+    def test_extended_trampoline_uses_relay_and_indirect_exits(self):
+        base = 0x100000000
+        raw = bytearray(0x2000)
+        struct.pack_into('<IIIIIIII', raw, 0, 0xfeedfacf, 0x100000c, 0, 2, 2, 144, 0, 0)
+        struct.pack_into('<II16sQQQQiiII', raw, 32, 0x19, 72, b'__TEXT',
+                         base, 0x1000, 0, 0x1000, 7, 7, 0, 0)
+        struct.pack_into('<II16sQQQQiiII', raw, 104, 0x19, 72, b'__PATCH',
+                         base + 0x9000000, 0x1000, 0x1000, 0x1000, 5, 5, 0, 0)
+        struct.pack_into('<I', raw, 0x400, 0xf9400064)
+        recipe = dict(expected_sha256=digest(raw), site=hex(base + 0x400),
+                      resume=hex(base + 0x404), approve=hex(base + 0x500),
+                      flag=hex(base + 0x700), cave=hex(base + 0x9000100),
+                      relay=hex(base + 0x800), original_hex='640040f9',
+                      review=dict(flag_binding_verified=True, approve_branch_verified=True,
+                                  x16_dead_verified=True))
+        with tempfile.TemporaryDirectory() as tmp:
+            case = Path(tmp)
+            source, recipe_path = case / 'agy', case / 'recipe.json'
+            source.write_bytes(raw)
+            fast.write_json(recipe_path, recipe)
+            output = case / 'out/agy'
+            subprocess.run([sys.executable, fast.ROOT / 'patch_skip_permissions.py',
+                            '--source', source, '--recipe', recipe_path,
+                            '--output', output], check=True, capture_output=True, text=True)
+            manifest = json.loads((case / 'out/manifest.json').read_text())
+            patched = output.read_bytes()
+            self.assertEqual(manifest['relay_address'], hex(base + 0x800))
+            self.assertEqual(manifest['trampoline_address'], hex(base + 0x9000100))
+            self.assertEqual(len(manifest['trampoline_hex']), 80)
+            self.assertEqual(len(manifest['relay_hex']), 24)
+            self.assertEqual(patched[0x800:0x800 + 12].hex(), manifest['relay_hex'])
+            self.assertEqual(patched[0x1100:0x1100 + 40].hex(), manifest['trampoline_hex'])
+            self.assertEqual(int.from_bytes(patched[0x400:0x404], 'little'), 0x14000100)
 
 
 if __name__ == '__main__':

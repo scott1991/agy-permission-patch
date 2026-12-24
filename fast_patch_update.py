@@ -22,16 +22,20 @@ from patch_skip_permissions import locate, read_layout
 ROOT = Path(__file__).resolve().parent
 DEFAULT_TARGET = Path('/Users/scott/.local/bin/agy')
 OBJDUMP = Path('/opt/homebrew/opt/llvm/bin/llvm-objdump')
-# Reviewed permission-mode check through agy 1.5.31, including all relative
-# branch offsets. The 1.5.29 layout shifted the four exit branches by 0x40 (still
-# b.ne to the shared exit); re-check those targets before editing this pattern.
+# Reviewed permission-mode check through agy 1.6.2, including all relative
+# branch offsets. 1.6.2 folds the mode check into one block whose final tbnz
+# (0x1046bf1e8) branches to the auto-approve entry (0x1046bf428).
 # No absolute code/data addresses occur in this block. Do not relax this pattern
 # to make a changed release pass; review that release through the full workflow.
 MODE_CHECK = tuple(int(word, 16) for word in '''
-f9400003 a9439464 a94f9863 b5000066 aa0503e6 aa0403e3 f10038df
-54000d01 f9400064 d28d8c25 f2ac2ee5 f2ce6f25 f2ee05a5 eb05009f
-54000c21 b9400864 d28dee45 f2acac65 6b05009f 54000b81 79401863
-d28c8ca4 6b04007f 54000b01 b27b03e0
+f9400064 a9439885 a9501c84 b5000067 aa0503e4 aa0603e7 f940d7e1 a9409825
+b4000066 aa0603e5 14000010 b4000065 f9401ca5 14000002 aa1f03e5 b4000145
+a94098a5 f0059288 91024108 eb0800bf 54000040 aa1f03e6 54000061 f94000c5
+14000002 aa1f03e5 f90097e5 36000060 aa1f03e0 14000022 f10038ff 540003e1
+f9400086 d28d8c27 f2ac2ee7 f2ce6f27 f2ee05a7 eb0700df 540002c1 b9400886
+d28dee47 f2acac67 6b0700df 540001e1 79401884 d28c8ca6 6b06009f 54000060
+aa1f03e0 1400000e aa0503e0 9724cfc2 f100001f 9a9f17e1 f94093e3 aa0103e0
+f940d7e1 14000006 aa1f03e0 14000004 aa1f03e0 14000002 aa1f03e0 37001200
 '''.split())
 FLAG_REGISTRAR = 'google3/base/go/flag.(*FlagSet).declareFlag'
 APPROVAL_CALLS = (
@@ -40,12 +44,13 @@ APPROVAL_CALLS = (
     'runtime.gcWriteBarrier2', 'google3/base/go/log.ctxlogf',
 )
 # The reviewed path from allocation to the auto-approval log, including
-# the two forward branches around Go's write barriers. agy 1.5.29 dropped the
-# alignment nop after the second write barrier; re-check the calls before editing.
+# the two forward branches around Go's write barriers. 1.6.2 keeps the nop after
+# the second write barrier and loads the pending step after the log call;
+# re-check the calls before editing.
 APPROVAL_MNEMONICS = '''
 orr adrp add orr bl str ldr ldp bl adrp add ldr str adrp ldr cbz ldr bl
-stp str ldr ldr bl adrp add ldr str adrp ldr cbz ldr bl stp str mov mov
-orr mov mov mov adrp add orr mov mov bl
+stp str ldr ldr bl adrp add ldr str adrp ldr cbz ldr bl stp str nop mov mov
+orr mov mov mov adrp add orr mov mov bl ldr
 '''.split()
 
 
@@ -184,9 +189,10 @@ def _is_load(word):
             or (word & 0x3A000000) == 0x28000000)  # LDP/STP (signed offset)
 
 
-def _is_ldr_x3_from_x0(word):
+def _is_replayable_ldr(word):
     return ((word & 0xFFC00000) == 0xF9400000      # LDR X, unsigned offset
-            and (word & 31) == 3 and ((word >> 5) & 31) == 0)
+            and ((word >> 5) & 31) != 16          # base register not x16
+            and (word & 31) != 16)                # dest register not x16
 
 
 def _ends_block(word):
@@ -196,6 +202,167 @@ def _ends_block(word):
             or (word & 0x7E000000) == 0x36000000   # tbz/tbnz
             or (word & 0xFFFFFC1F) == 0xD61F0000   # br
             or (word & 0xFFFFFC1F) == 0xD65F0000)  # ret
+
+
+def _sign_extend(value, bits):
+    return value - (1 << bits) if value & (1 << (bits - 1)) else value
+
+
+def _direct_branch(word):
+    """Return (kind, byte offset) for direct PC-relative ARM64 branches."""
+    if (word & 0xFC000000) in (0x14000000, 0x94000000):
+        return ('bl' if word & 0x80000000 else 'b',
+                _sign_extend(word & 0x3FFFFFF, 26) * 4)
+    if (word & 0xFF000010) == 0x54000000:
+        return ('b.cond', _sign_extend((word >> 5) & 0x7FFFF, 19) * 4)
+    if (word & 0x7E000000) == 0x34000000:
+        return ('cbz', _sign_extend((word >> 5) & 0x7FFFF, 19) * 4)
+    if (word & 0x7E000000) == 0x36000000:
+        return ('tbz', _sign_extend((word >> 5) & 0x3FFF, 14) * 4)
+    return None
+
+
+_X16_LOAD_MNEMONICS = frozenset('''
+ldr ldrb ldrh ldrsb ldrsh ldrsw ldur ldurb ldurh ldursb ldursh ldursw
+ldp ldnp ldaxr ldxr ldar ldlar ldarb ldarh ldaxrb ldaxrh
+'''.split())
+_X16_WRITE_MNEMONICS = frozenset('''
+mov adrp adr movz movn orr and add sub adds subs lsl lsr asr mul madd msub
+udiv sdiv bic eor eon cset csel csinc csinv csneg neg negs mvn sxtw sxtb sxth
+uxtb uxth ubfx sbfx
+'''.split())
+
+
+def _x16_access(row):
+    """Return (reads, writes) for x16/w16; unknown forms count as reads."""
+    asm = row[2]
+    if not re.search(r'\b[wx]16\b', asm):
+        return False, False
+
+    def mentions(text):
+        return re.search(r'\b[wx]16\b', text) is not None
+
+    parts = asm.split(None, 1)
+    mnemonic = parts[0]
+    operands = parts[1] if len(parts) > 1 else ''
+    if mnemonic in ('cmp', 'cmn', 'tst', 'tbz', 'tbnz', 'cbz', 'cbnz') \
+            or mnemonic.startswith('st'):
+        return True, False
+    if mnemonic in _X16_LOAD_MNEMONICS:
+        if '[' in operands:
+            destination, address = operands.split('[', 1)
+            return mentions(address), mentions(destination)
+        destination, _, remaining = operands.partition(',')
+        return mentions(remaining), mentions(destination)
+    if mnemonic in _X16_WRITE_MNEMONICS:
+        destination, _, remaining = operands.partition(',')
+        return mentions(remaining), mentions(destination)
+    return True, False
+
+
+def _x16_dead_after(handler, entry_indices):
+    """True when every path from the entries overwrites x16 before reading it."""
+    require(all(0 <= position < len(handler) for position in entry_indices),
+            'Insertion entry points are outside the handler')
+    pcs = [row[0] for row in handler]
+    index = {pc: position for position, pc in enumerate(pcs)}
+    reads, writes, successors = [], [], []
+    for position, row in enumerate(handler):
+        pc, word, _ = row
+        read, write = _x16_access(row)
+        reads.append(read)
+        writes.append(write)
+        following = position + 1 if position + 1 < len(handler) else None
+        branch = _direct_branch(word)
+        if branch:
+            kind, offset = branch
+            target = index.get(pc + offset)
+            if kind == 'b':
+                successors.append([] if target is None else [target])
+            elif kind == 'bl':
+                successors.append([] if following is None else [following])
+            else:
+                successors.append(([] if target is None else [target])
+                                  + ([] if following is None else [following]))
+        elif (word & 0xFFFFFC1F) == 0xD61F0000:  # br
+            successors.append([])
+        elif (word & 0xFFFFFC1F) == 0xD63F0000:  # blr
+            successors.append([] if following is None else [following])
+        elif (word & 0xFFFFFC1F) == 0xD65F0000:  # ret
+            successors.append([])
+        else:
+            successors.append([] if following is None else [following])
+    live = [False] * len(handler)
+    changed = True
+    while changed:
+        changed = False
+        for position in range(len(handler) - 1, -1, -1):
+            live_after = any(live[successor] for successor in successors[position])
+            result = reads[position] or (not writes[position] and live_after)
+            if result != live[position]:
+                live[position] = result
+                changed = True
+    return not any(live[position] for position in entry_indices)
+
+
+def _approve_index(handler, tail_end):
+    """Find the auto-approve entry: the tail word or its direct branch target."""
+    row = handler[tail_end]
+    branch = _direct_branch(row[1])
+    if branch is None:
+        return tail_end
+    kind, offset = branch
+    require(kind in ('b', 'b.cond', 'cbz', 'tbz'),
+            'Auto-approve branch changed; use full analysis')
+    pcs = {row[0]: position for position, row in enumerate(handler)}
+    target = pcs.get(row[0] + offset)
+    require(target is not None,
+            'Auto-approve branch target is outside the handler; use full analysis')
+    return target
+
+
+def _branch_reachable(pc, target):
+    delta = target - pc
+    return delta % 4 == 0 and -(1 << 27) <= delta < (1 << 27)
+
+
+def _adrp_reachable(pc, target):
+    pages = ((target & ~4095) - (pc & ~4095)) // 4096
+    return -(1 << 20) <= pages < (1 << 20)
+
+
+def _padding_candidates(plan):
+    candidates = []
+    for candidate in plan.get('padding_candidates', []):
+        address = int(candidate['address'], 16)
+        available = candidate.get('available_bytes')
+        available = 24 if available is None else int(available)
+        candidates.append((address, available))
+    return candidates
+
+
+def _choose_trampoline_locations(plan, site, approve, flag):
+    resume = site + 4
+    candidates = _padding_candidates(plan)
+    for cave, available in candidates:
+        if (available >= 24 and _branch_reachable(site, cave)
+                and _branch_reachable(cave + 12, approve)
+                and _branch_reachable(cave + 20, resume)
+                and _adrp_reachable(cave, flag)):
+            return cave, None
+    mains = [(address, available) for address, available in candidates
+             if available >= 40]
+    relays = [address for address, available in candidates
+              if available >= 12 and _branch_reachable(site, address)]
+    for cave, _available in mains:
+        if not (_adrp_reachable(cave, flag)
+                and _adrp_reachable(cave + 12, approve)
+                and _adrp_reachable(cave + 28, resume)):
+            continue
+        for relay in relays:
+            if relay != cave and _adrp_reachable(relay, cave):
+                return cave, relay
+    raise ValueError('No executable padding within branch range; use full analysis')
 
 
 def derive_site(handler):
@@ -211,7 +378,7 @@ def derive_site(handler):
     start = end
     while start > 0 and _is_load(handler[start - 1][1]):
         start -= 1
-    require(start < end and _is_ldr_x3_from_x0(handler[start][1]),
+    require(start < end and _is_replayable_ldr(handler[start][1]),
             'Permission-mode prologue changed; use full analysis')
     require(start == 0 or _ends_block(handler[start - 1][1]),
             'Permission-mode site is not a block entry; use full analysis')
@@ -228,16 +395,18 @@ def locate_recipe(raw, plan, init, handler, function_names=None):
     require(len(sites) <= 1, 'Permission-mode pattern ambiguous; use full analysis')
     if sites:
         site_index = sites[0]
-        approve_index = site_index + len(MODE_CHECK) - 1
+        tail_end = site_index + len(MODE_CHECK) - 1
     else:
-        site_index, approve_index = derive_site(handler)
+        site_index, tail_end = derive_site(handler)
+    approve_index = _approve_index(handler, tail_end)
+    require(approve_index > site_index, 'Auto-approve entry does not follow the site')
     site = handler[site_index][0]
     approve = handler[approve_index][0]
     print(f'Permission-mode site {hex(site)}: '
           + ('exact pattern match' if sites else 'derived from the strict semantic tail'))
-    # x16 must not be read later on either path. A stricter ban on any use is
-    # deliberately inexpensive and conservative; a changed layout falls back.
-    require(not any(re.search(r'\b[wx]16\b', row[2]) for row in handler[site_index:]),
+    # The trampoline clobbers x16 before entering either path. Reject when x16
+    # is read before being overwritten on any path from resume or approve.
+    require(_x16_dead_after(handler, [site_index + 1, approve_index]),
             'x16 use after patch site; use full analysis')
     log_marker = b'Always-proceed: auto-approving tool confirmation %q at step %d'
     log_refs = []
@@ -251,6 +420,7 @@ def locate_recipe(raw, plan, init, handler, function_names=None):
             pass
     require(len(log_refs) == 1, 'Auto-approve log reference changed; use full analysis')
     require(plan['padding_candidates'], 'No executable padding; use full analysis')
+    cave, relay = _choose_trampoline_locations(plan, site, approve, flag)
     automated = function_names is not None
     if automated:
         # Between the flag arguments and BL, only x5 and x6 are initialized.
@@ -259,22 +429,27 @@ def locate_recipe(raw, plan, init, handler, function_names=None):
         require(words[binding_index + 7] == 0xd2800766 and
                 direct_call_name(init[binding_index + 8], function_names) == FLAG_REGISTRAR,
                 'Flag registration call changed; use full analysis')
-        approval = handler[approve_index:log_refs[0] + 6]
-        require([asm.split()[0] for _, _, asm in approval] == APPROVAL_MNEMONICS and
+        approval = handler[approve_index:approve_index + len(APPROVAL_MNEMONICS)]
+        require(len(approval) == len(APPROVAL_MNEMONICS) and
+                [asm.split()[0] for _, _, asm in approval] == APPROVAL_MNEMONICS and
                 [word for _, word, asm in approval if asm.split()[0] == 'cbz']
                 == [0x34000083, 0x34000081],
                 'Auto-approve path changed; use full analysis')
         require(tuple(direct_call_name(row, function_names) for row in approval
                       if row[2].split()[0] == 'bl') == APPROVAL_CALLS,
                 'Auto-approve calls changed; use full analysis')
+        require(approve_index < log_refs[0] < approve_index + len(APPROVAL_MNEMONICS),
+                'Auto-approve log reference changed; use full analysis')
     note = ('Automated static review passed for the source SHA256 and known ARM64 paths.'
-            if automated else 'Strict 1.3.5 instruction pattern matched; read review.md before --reviewed.')
+            if automated else 'Strict 1.6.2 instruction pattern matched; read review.md before --reviewed.')
     recipe = dict(expected_sha256=hashlib.sha256(raw).hexdigest(), site=hex(site),
                   resume=hex(site + 4), approve=hex(approve), flag=hex(flag),
-                  cave=plan['padding_candidates'][0]['address'],
+                  cave=hex(cave),
                   original_hex=handler[site_index][1].to_bytes(4, 'little').hex(),
                   review=dict(flag_binding_verified=automated, approve_branch_verified=automated,
                               x16_dead_verified=automated, note=note))
+    if relay is not None:
+        recipe['relay'] = hex(relay)
     snippet = ['Flag registration (x2 = bool, x3 = exact flag name):']
     snippet += [f'{pc:#x}: {word:08x}  {asm}'
                 for pc, word, asm in init[max(0, binding_index - 5):binding_index + 9]]
@@ -300,18 +475,24 @@ def _check_recipe(plan, handler, function_names, recipe, flag):
     approve = int(recipe['approve'], 16)
     require(site in by_pc and approve in by_pc, 'Recipe site or approve is outside the handler')
     site_index, approve_index = by_pc[site], by_pc[approve]
-    require(_is_ldr_x3_from_x0(handler[site_index][1]),
-            'Recipe site is not the permission-mode LDR')
+    require(_is_replayable_ldr(handler[site_index][1]),
+            'Recipe site is not a replayable LDR instruction')
     require(site_index == 0 or _ends_block(handler[site_index - 1][1]),
             'Recipe site is not a block entry')
     tail = [row[1] for row in handler[site_index + 3:site_index + len(MODE_CHECK)]]
     require(tail == list(MODE_CHECK[3:]), 'Recipe site does not match the strict semantic tail')
     require(int(recipe['resume'], 16) == site + 4, 'Recipe resume must be site + 4')
+    resume_index = by_pc.get(site + 4)
+    require(resume_index is not None, 'Recipe resume is outside the handler')
     require(str(recipe.get('original_hex', '')).lower().removeprefix('0x')
             == handler[site_index][1].to_bytes(4, 'little').hex(),
             'Recipe original_hex does not match the site')
     require(approve_index > site_index, 'Recipe approve must follow the site')
-    require(not any(re.search(r'\b[wx]16\b', row[2]) for row in handler[site_index:]),
+    tail_end = site_index + len(MODE_CHECK) - 1
+    require(tail_end < len(handler), 'Recipe site is too close to the end of the handler')
+    require(approve == handler[_approve_index(handler, tail_end)][0],
+            'Recipe approve is not the auto-approve branch target')
+    require(_x16_dead_after(handler, [resume_index, approve_index]),
             'x16 use after patch site; reject the recipe')
     approval = handler[approve_index:approve_index + len(APPROVAL_MNEMONICS)]
     require(len(approval) == len(APPROVAL_MNEMONICS), 'Auto-approve path is truncated')
@@ -322,9 +503,39 @@ def _check_recipe(plan, handler, function_names, recipe, flag):
     require(tuple(direct_call_name(row, function_names) for row in approval
                   if _mnemonic(row) == 'bl') == APPROVAL_CALLS,
             'Auto-approve calls changed; reject the recipe')
-    caves = {candidate['address'].lower() for candidate in plan.get('padding_candidates', [])}
-    require(str(recipe.get('cave', '')).lower() in caves,
-            'Recipe cave is not an executable padding candidate')
+    candidates = {}
+    for candidate in plan.get('padding_candidates', []):
+        available = candidate.get('available_bytes')
+        candidates[int(candidate['address'], 16)] = 24 if available is None else int(available)
+    try:
+        cave = int(str(recipe.get('cave', '')), 16)
+    except ValueError:
+        cave = None
+    require(cave in candidates, 'Recipe cave is not an executable padding candidate')
+    relay_value = recipe.get('relay')
+    if relay_value not in (None, ''):
+        try:
+            relay = int(str(relay_value), 16)
+        except ValueError:
+            relay = None
+        require(relay in candidates and relay != cave,
+                'Recipe relay is not a distinct executable padding candidate')
+        require(candidates[relay] >= 12, 'Recipe relay padding is too small')
+        require(candidates[cave] >= 40,
+                'Recipe cave padding is too small for the extended trampoline')
+        require(_branch_reachable(site, relay), 'Recipe relay is out of branch range')
+        require(_adrp_reachable(cave, flag)
+                and _adrp_reachable(cave + 12, approve)
+                and _adrp_reachable(cave + 28, site + 4)
+                and _adrp_reachable(relay, cave),
+                'Recipe extended trampoline address is out of range')
+    else:
+        require(candidates[cave] >= 24, 'Recipe cave padding is too small')
+        require(_branch_reachable(site, cave)
+                and _branch_reachable(cave + 12, approve)
+                and _branch_reachable(cave + 20, site + 4),
+                'Recipe cave is out of branch range; provide relay')
+        require(_adrp_reachable(cave, flag), 'Recipe flag address is out of ADRP range')
     recipe['review'] = dict(flag_binding_verified=True, approve_branch_verified=True,
                             x16_dead_verified=True,
                             note='External proposal validated against the strict semantic checks.')
@@ -561,11 +772,12 @@ def review_snapshot(case, binary, plan, automated=False):
     write_json(recipe_path, recipe)
     summary = ('Automated static review passed. Candidate requires a local behavior test.'
                if automated else
-               'Strict 1.3.5 pattern matched. Confirm the flag binding and branch entry below before applying.')
+               'Strict 1.6.2 pattern matched. Confirm the flag binding and branch entry below before applying.')
     (case / 'review.md').write_text(
         '# Fast patch review\n\nSHA256: `' + recipe['expected_sha256'] + '`\n\n'
-        + summary + ' x16 has no later uses. The patcher separately '
-        'checks protections, zero padding, original bytes and branch ranges.\n\n'
+        + summary + ' x16 is overwritten before any later read. The patcher separately '
+        'checks protections, zero padding, original bytes and branch ranges; a nearby relay '
+        'stub is used when the main cave is out of direct branch range.\n\n'
         '```json\n' + json.dumps(recipe, indent=2) + '\n```\n\n```asm\n'
         + snippet + '\n```\n')
     return recipe_path
@@ -744,7 +956,7 @@ def apply(case, reviewed, full_tests):
     require(sha(target) == recipe['expected_sha256'] == plan['sha256'], 'Target version changed; prepare again')
     for key in ('flag_binding_verified', 'approve_branch_verified', 'x16_dead_verified'):
         recipe['review'][key] = True
-    recipe['review']['note'] = 'Strict 1.3.5 pattern matched; operator reviewed review.md before apply.'
+    recipe['review']['note'] = 'Strict 1.6.2 pattern matched; operator reviewed review.md before apply.'
     recipe_path = case / 'recipe.fast.json'
     write_json(recipe_path, recipe)
     # Each retry gets fresh output/logs; no existing patch evidence is overwritten.

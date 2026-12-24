@@ -38,20 +38,37 @@ selected = [r for r in rows if init_re.match(r['name']) or r['name'].endswith('.
 caves = []
 for s in segments:
     if not s['prot'] & 4 or not s['length']: continue
-    ends = [z for a,z in sections if s['address'] <= a < s['address']+s['size']]
-    begin = max(ends) if ends else s['address']
-    begin = (begin+3)//4*4
-    limit = s['address']+s['length']
-    if begin+24 <= limit:
-        offset = s['offset']+begin-s['address']
-        if raw[offset:offset+24]==bytes(24):
-            caves.append(dict(address=hex(begin),offset=offset,available_bytes=limit-begin))
+    limit = s['address'] + s['length']
+    covered = sorted((a, z) for a, z in sections if s['address'] <= a < limit)
+    gaps = []
+    if covered:
+        cursor = covered[0][1]
+        for a, z in covered[1:]:
+            if a > cursor:
+                gaps.append((cursor, min(a, limit)))
+            cursor = max(cursor, z)
+        if limit > cursor:
+            gaps.append((cursor, limit))
+    else:
+        gaps.append((s['address'], limit))
+    for gap_start, gap_end in gaps:
+        begin = (gap_start + 3) // 4 * 4
+        if begin >= gap_end:
+            continue
+        offset = s['offset'] + begin - s['address']
+        chunk = raw[offset:offset + (gap_end - begin)]
+        available = len(chunk) - len(chunk.lstrip(b'\0'))
+        # Small gaps (>=12 bytes) can serve as a near relay stub when the
+        # larger main trampoline padding is outside direct branch range.
+        if available >= 12:
+            caves.append(dict(address=hex(begin), offset=offset, available_bytes=available))
+caves.sort(key=lambda c: (-c['available_bytes'], int(c['address'], 16)))
 report = dict(source=str(args.source.resolve()), snapshot=str(binary), sha256=digest,
               targets=selected, padding_candidates=caves,
               warning='Padding is only a candidate. Flag address, branch semantics, and scratch register liveness need fresh review.')
 (trial/'analysis-plan.json').write_text(json.dumps(report,indent=2)+'\n')
 recipe = dict(expected_sha256=digest,site='TODO',resume='TODO',approve='TODO',flag='TODO',
-              cave=caves[0]['address'] if caves else 'TODO',original_hex='TODO',
+              cave=caves[0]['address'] if caves else 'TODO',relay=None,original_hex='TODO',
               review=dict(flag_binding_verified=False,approve_branch_verified=False,x16_dead_verified=False,
                           note='Fill from this version after disassembly review; never copy old offsets blindly.'))
 (trial/'recipe.template.json').write_text(json.dumps(recipe,indent=2)+'\n')

@@ -8,7 +8,7 @@ python3 fast_patch_update.py prepare
 python3 fast_patch_update.py apply --case updates/<hash> --reviewed
 ```
 
-`prepare` uses the Go function table and LLVM to find the patch location again. It runs without Ghidra, LLM calls, or installation. It requires an exact match to the verified 1.3.5 permission check instructions, a unique flag name and binding, a reference to the auto-approval log, and no subsequent use of x16. It resolves the addresses for the current build. `review.md` lists the instructions to review manually. `--reviewed` records that the operator completed the code review.
+`prepare` uses the Go function table and LLVM to find the patch location again. It runs without Ghidra, LLM calls, or installation. It requires an exact match to the verified 1.6.2 permission check instructions, a unique flag name and binding, a reference to the auto-approval log, and that x16 is overwritten before any later read. It resolves the addresses for the current build. `review.md` lists the instructions to review manually. `--reviewed` records that the operator completed the code review.
 
 The locator has two tiers. It first tries the exact verified instruction sequence. If only the leading load prologue changed, it matches the unchanged semantic tail (the mode compare, auto-approval path, and log reference) and re-derives the `ldr x3,[x0]`/`ldp` prologue, requiring the site to start a basic block. `original_hex` is read from the actual site word. A changed tail, an ambiguous site, a live x16, or a different flag binding still stops the fast path.
 
@@ -40,7 +40,7 @@ To replay just the diagnosis, use **Run workflow** and set `diagnose_run_id` to 
 
 ### Recipe proposals
 
-`python3 fast_patch_update.py build-candidate --source <agy> --out updates/<hash> --recipe proposal.json` validates an externally proposed recipe (for example from opencode) against the prepared case: source SHA-256, flag binding, site/resume/approve, `original_hex`, x16 liveness, the strict auto-approve mnemonic and call sequence, and the padding candidate. It then patches and signs exactly like the automated path. The validator rejects guesses and never relaxes the pattern, so an LLM proposal cannot bypass the checks. The CI fallback uses the same command.
+`python3 fast_patch_update.py build-candidate --source <agy> --out updates/<hash> --recipe proposal.json` validates an externally proposed recipe (for example from opencode) against the prepared case: source SHA-256, flag binding, site/resume/approve, `original_hex`, x16 liveness, the strict auto-approve mnemonic and call sequence, and the padding candidate (plus an optional relay candidate when the main cave is out of direct branch range). It then patches and signs exactly like the automated path. The validator rejects guesses and never relaxes the pattern, so an LLM proposal cannot bypass the checks. The CI fallback uses the same command.
 
 ## 1. Save the updated version and prepare the analysis
 
@@ -76,9 +76,10 @@ Locate the relevant logic in the pseudocode and verify it against the original A
 | `original_hex` | The four original bytes at `site` in the file's little-endian order |
 | `resume` | `site + 4`, where execution resumes after replaying the original instruction when the flag is absent |
 | `approve` | Entry to the existing `always-proceed` branch in the same function, before that branch initializes and configures its objects |
-| `cave` | At least 24 bytes of zero padding outside all existing sections in a file-backed executable segment |
+| `cave` | At least 24 bytes of zero padding outside all existing sections in a file-backed executable segment, or 40 bytes when `relay` is used |
+| `relay` | Optional nearby zero-padding candidate (at least 12 bytes outside all sections) within ±128 MiB of `site` when direct branches to/from `cave` are out of range |
 
-`analysis-plan.json` lists possible padding at the end of a segment. Verify branch range and memory protection before choosing a location. The three `review` fields in `recipe.template.json` default to false. Set them to true only after verifying the flag binding, the auto-approval branch, and that x16 holds no live value at the insertion point.
+`analysis-plan.json` lists possible zero-padding gaps between sections and after the last section of executable segments. Verify branch range and memory protection before choosing a location. When the main cave is outside direct branch range, the patcher uses a 12-byte `relay` stub near the site that jumps to the main trampoline with ADRP/ADD/BR. The three `review` fields in `recipe.template.json` default to false. Set them to true only after verifying the flag binding, the auto-approval branch, and that x16 holds no live value at the insertion point.
 
 For this disassembly command, substitute the function's new start and end addresses from `targets.json`.
 
@@ -105,7 +106,7 @@ codesign --force --sign - --preserve-metadata=entitlements,flags,identifier \
 codesign --verify --strict --verbose=2 "$AGY_CASE_DIR/candidate/agy"
 ```
 
-The patcher checks the SHA-256, ARM64 format, original instruction, segment protection, padding location, and branch range. It calculates file offsets from the Mach-O segments for each build. It preserves existing output and manifest files. Use a new output directory for each retry.
+The patcher checks the SHA-256, ARM64 format, original instruction, segment protection, padding location, and branch range. It calculates file offsets from the Mach-O segments for each build. It preserves existing output and manifest files. If the recipe names a `relay`, the site branches to that nearby stub, which jumps to the extended main trampoline. Use a new output directory for each retry.
 
 These checks catch common wrong-build errors. Step 2 still requires review of the control flow. Signing changes the SHA-256 again, so record the output of `shasum -a 256 "$AGY_CASE_DIR/candidate/agy"`. The candidate uses a local ad hoc signature.
 
