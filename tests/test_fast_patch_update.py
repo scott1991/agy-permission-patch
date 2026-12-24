@@ -20,7 +20,7 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def fixture(base=0x100000000):
+def fixture(base=0x100000000, mode_check=fast.MODE_CHECK):
     raw = bytearray(0x1000)
     struct.pack_into('<IIIIIIII', raw, 0, 0xfeedfacf, 0x100000c, 0, 2, 1, 72, 0, 0)
     struct.pack_into('<II16sQQQQiiII', raw, 32, 0x19, 72, b'__TEXT',
@@ -35,9 +35,9 @@ def fixture(base=0x100000000):
     init_words = (pair(base + 0x100, base + 0x700, 2)
                   + pair(base + 0x108, base + 0x200, 3)
                   + [0xb27e0be4, 0xd503201f, 0xd503201f, 0xd503201f, 0x94000000])
-    handler_words = list(fast.MODE_CHECK)
+    handler_words = list(mode_check)
     kind, offset = fast._direct_branch(handler_words[-1])
-    approve_index = len(fast.MODE_CHECK) - 1 + offset // 4
+    approve_index = len(mode_check) - 1 + offset // 4
     handler_words += [0xd503201f] * (approve_index + 1 - len(handler_words))
     handler_words += pair(base + 0x400 + len(handler_words) * 4, base + 0x300, 6)
     handler_words += [0xd503201f] * 6
@@ -96,6 +96,26 @@ class LocatorTests(unittest.TestCase):
         self.assertEqual(target['address'], hex(base + 0x400))
         self.assertEqual(target['name'], 'renamed.handler')
 
+    def test_relocated_fingerprint_requires_the_reviewed_snapshot(self):
+        reviewed_sha256 = '13582618a5470511c1fdecfb77f725757076785defb807e6803a06413e43f926'
+        mode_check = fast.MODE_CHECK_BY_SHA256[reviewed_sha256]
+        raw, plan, init, handler = fixture(mode_check=mode_check)
+        segments, _ = fast.read_layout(raw)
+        functions = [(handler[0][0], handler[-1][0] + 4, 'handleToolConfirmationForFence')]
+        plan['sha256'] = digest(raw)
+        modified = raw[:-1] + bytes([raw[-1] ^ 1])
+
+        with patch.dict(fast.MODE_CHECK_BY_SHA256, {plan['sha256']: mode_check}):
+            target = fast._handler_target([], raw, segments, functions)
+            recipe, _ = fast.locate_recipe(raw, plan, init, handler)
+            self.assertEqual(recipe['site'], target['address'])
+            with self.assertRaisesRegex(ValueError, 'Target functions changed'):
+                fast._handler_target([], modified, segments, functions)
+            with self.assertRaisesRegex(ValueError, 'pattern changed'):
+                fast.locate_recipe(modified, plan, init, handler)
+            with self.assertRaisesRegex(ValueError, 'Snapshot hash mismatch'):
+                fast.validate_recipe(modified, plan, init, handler, {}, recipe)
+
     def test_global_flag_binding_ignores_the_init_name(self):
         raw, _plan, init, _handler = fixture()
         base = init[0][0] - 0x100
@@ -127,7 +147,8 @@ class LocatorTests(unittest.TestCase):
                     stream.write(f'{hex(start)}\t{hex(end)}\t{name}\n')
             captured = {}
 
-            def fake_check(plan, handler_rows, function_names, proposed, flag):
+            def fake_check(snapshot, plan, handler_rows, function_names, proposed, flag):
+                captured['snapshot'] = snapshot
                 captured['flag'] = flag
                 captured['handler'] = handler_rows
                 return proposed
@@ -137,6 +158,7 @@ class LocatorTests(unittest.TestCase):
                 fast.validate_recipe_direct(case, binary, plan, recipe)
         self.assertEqual(captured['flag'], int(recipe['flag'], 16))
         self.assertEqual(captured['handler'], handler)
+        self.assertEqual(captured['snapshot'], raw)
 
     def test_duplicate_site_is_rejected(self):
         raw, plan, init, handler = fixture()

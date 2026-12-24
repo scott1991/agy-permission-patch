@@ -8,7 +8,7 @@ python3 fast_patch_update.py prepare
 python3 fast_patch_update.py apply --case updates/<hash> --reviewed
 ```
 
-`prepare` uses the Go function table and LLVM to find the patch location again. It runs without Ghidra, LLM calls, or installation. It requires an exact match to the verified 1.6.2 permission check instructions, a unique flag name and binding, a reference to the auto-approval log, and that x16 is overwritten before any later read. It resolves the addresses for the current build. `review.md` lists the instructions to review manually. `--reviewed` records that the operator completed the code review.
+`prepare` uses the Go function table and LLVM to find the patch location again. It runs without Ghidra, LLM calls, or installation. It checks a reviewed permission-mode instruction sequence, a unique flag name and binding, a reference to the auto-approval log, and that x16 is overwritten before any later read. The v1.6.4 instruction sequence applies only to the reviewed upstream SHA-256. `review.md` lists the instructions to review manually. `--reviewed` records that the operator completed the code review.
 
 The locator has two tiers. It first tries the exact verified instruction sequence. If only the leading load prologue changed, it matches the unchanged semantic tail (the mode compare, auto-approval path, and log reference) and re-derives the `ldr x3,[x0]`/`ldp` prologue, requiring the site to start a basic block. `original_hex` is read from the actual site word. A changed tail, an ambiguous site, a live x16, or a different flag binding still stops the fast path.
 

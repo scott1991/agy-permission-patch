@@ -25,8 +25,7 @@ OBJDUMP = Path('/opt/homebrew/opt/llvm/bin/llvm-objdump')
 # Reviewed permission-mode check through agy 1.6.2, including all relative
 # branch offsets. 1.6.2 folds the mode check into one block whose final tbnz
 # (0x1046bf1e8) branches to the auto-approve entry (0x1046bf428).
-# No absolute code/data addresses occur in this block. Do not relax this pattern
-# to make a changed release pass; review that release through the full workflow.
+# The encoded address and call displacements are part of the exact match.
 MODE_CHECK = tuple(int(word, 16) for word in '''
 f9400064 a9439885 a9501c84 b5000067 aa0503e4 aa0603e7 f940d7e1 a9409825
 b4000066 aa0603e5 14000010 b4000065 f9401ca5 14000002 aa1f03e5 b4000145
@@ -37,6 +36,14 @@ d28dee47 f2acac67 6b0700df 540001e1 79401884 d28c8ca6 6b06009f 54000060
 aa1f03e0 1400000e aa0503e0 9724cfc2 f100001f 9a9f17e1 f94093e3 aa0103e0
 f940d7e1 14000006 aa1f03e0 14000004 aa1f03e0 14000002 aa1f03e0 37001200
 '''.split())
+# agy 1.6.4 build 4620199824064512 relocates the ADRP/ADD pair and the call
+# to ClassifyComputerPermission. Keep all three words tied to that snapshot.
+MODE_CHECK_BY_SHA256 = {
+    '13582618a5470511c1fdecfb77f725757076785defb807e6803a06413e43f926': (
+        MODE_CHECK[:17] + (0xf0059ba8, 0x91150108) + MODE_CHECK[19:51]
+        + (0x9722e392,) + MODE_CHECK[52:]
+    ),
+}
 FLAG_REGISTRAR = 'google3/base/go/flag.(*FlagSet).declareFlag'
 APPROVAL_CALLS = (
     'runtime.mallocgcSmallScanNoHeaderSC4', 'runtime.convTstring',
@@ -365,11 +372,11 @@ def _choose_trampoline_locations(plan, site, approve, flag):
     raise ValueError('No executable padding within branch range; use full analysis')
 
 
-def derive_site(handler):
+def derive_site(handler, mode_check=MODE_CHECK):
     # Struct offsets change between releases. Keep the semantic tail (the mode
     # checks through the auto-approve entry) strict, and re-derive only the load
     # prologue and its block entry. Anything else still needs the full workflow.
-    suffix = MODE_CHECK[3:]
+    suffix = mode_check[3:]
     words = [row[1] for row in handler]
     matches = [i for i in range(len(words) - len(suffix) + 1)
                if tuple(words[i:i + len(suffix)]) == suffix]
@@ -386,18 +393,20 @@ def derive_site(handler):
 
 
 def locate_recipe(raw, plan, init, handler, function_names=None):
+    source_sha256 = hashlib.sha256(raw).hexdigest()
+    mode_check = MODE_CHECK_BY_SHA256.get(source_sha256, MODE_CHECK)
     flag, binding_index = find_flag_binding(raw, init)
     segments, _ = read_layout(raw)
     words = [row[1] for row in init]
     handler_words = [row[1] for row in handler]
-    sites = [i for i in range(len(handler_words) - len(MODE_CHECK) + 1)
-             if tuple(handler_words[i:i + len(MODE_CHECK)]) == MODE_CHECK]
+    sites = [i for i in range(len(handler_words) - len(mode_check) + 1)
+             if tuple(handler_words[i:i + len(mode_check)]) == mode_check]
     require(len(sites) <= 1, 'Permission-mode pattern ambiguous; use full analysis')
     if sites:
         site_index = sites[0]
-        tail_end = site_index + len(MODE_CHECK) - 1
+        tail_end = site_index + len(mode_check) - 1
     else:
-        site_index, tail_end = derive_site(handler)
+        site_index, tail_end = derive_site(handler, mode_check)
     approve_index = _approve_index(handler, tail_end)
     require(approve_index > site_index, 'Auto-approve entry does not follow the site')
     site = handler[site_index][0]
@@ -441,8 +450,8 @@ def locate_recipe(raw, plan, init, handler, function_names=None):
         require(approve_index < log_refs[0] < approve_index + len(APPROVAL_MNEMONICS),
                 'Auto-approve log reference changed; use full analysis')
     note = ('Automated static review passed for the source SHA256 and known ARM64 paths.'
-            if automated else 'Strict 1.6.2 instruction pattern matched; read review.md before --reviewed.')
-    recipe = dict(expected_sha256=hashlib.sha256(raw).hexdigest(), site=hex(site),
+            if automated else 'Strict instruction pattern matched; read review.md before --reviewed.')
+    recipe = dict(expected_sha256=source_sha256, site=hex(site),
                   resume=hex(site + 4), approve=hex(approve), flag=hex(flag),
                   cave=hex(cave),
                   original_hex=handler[site_index][1].to_bytes(4, 'little').hex(),
@@ -459,12 +468,15 @@ def locate_recipe(raw, plan, init, handler, function_names=None):
     return recipe, '\n'.join(snippet)
 
 
-def _check_recipe(plan, handler, function_names, recipe, flag):
+def _check_recipe(raw, plan, handler, function_names, recipe, flag):
     # Gate for externally proposed recipes (including LLM output). The patcher
     # still re-checks bytes, protection, padding and branch ranges; these checks
     # cover the semantic choices that the patcher cannot know.
-    require(str(recipe.get('expected_sha256', '')).lower() == plan['sha256'].lower(),
+    source_sha256 = hashlib.sha256(raw).hexdigest()
+    require(source_sha256 == plan['sha256'].lower(), 'Snapshot hash mismatch')
+    require(str(recipe.get('expected_sha256', '')).lower() == source_sha256,
             'Recipe SHA256 mismatch')
+    mode_check = MODE_CHECK_BY_SHA256.get(source_sha256, MODE_CHECK)
     try:
         proposed_flag = int(str(recipe.get('flag')), 16)
     except ValueError:
@@ -479,8 +491,8 @@ def _check_recipe(plan, handler, function_names, recipe, flag):
             'Recipe site is not a replayable LDR instruction')
     require(site_index == 0 or _ends_block(handler[site_index - 1][1]),
             'Recipe site is not a block entry')
-    tail = [row[1] for row in handler[site_index + 3:site_index + len(MODE_CHECK)]]
-    require(tail == list(MODE_CHECK[3:]), 'Recipe site does not match the strict semantic tail')
+    tail = [row[1] for row in handler[site_index + 3:site_index + len(mode_check)]]
+    require(tail == list(mode_check[3:]), 'Recipe site does not match the strict semantic tail')
     require(int(recipe['resume'], 16) == site + 4, 'Recipe resume must be site + 4')
     resume_index = by_pc.get(site + 4)
     require(resume_index is not None, 'Recipe resume is outside the handler')
@@ -488,7 +500,7 @@ def _check_recipe(plan, handler, function_names, recipe, flag):
             == handler[site_index][1].to_bytes(4, 'little').hex(),
             'Recipe original_hex does not match the site')
     require(approve_index > site_index, 'Recipe approve must follow the site')
-    tail_end = site_index + len(MODE_CHECK) - 1
+    tail_end = site_index + len(mode_check) - 1
     require(tail_end < len(handler), 'Recipe site is too close to the end of the handler')
     require(approve == handler[_approve_index(handler, tail_end)][0],
             'Recipe approve is not the auto-approve branch target')
@@ -544,7 +556,7 @@ def _check_recipe(plan, handler, function_names, recipe, flag):
 
 def validate_recipe(raw, plan, init, handler, function_names, recipe):
     flag, _ = find_flag_binding(raw, init)
-    return _check_recipe(plan, handler, function_names, recipe, flag)
+    return _check_recipe(raw, plan, handler, function_names, recipe, flag)
 
 
 def already_installed(target, toolkit=None):
@@ -668,7 +680,8 @@ def _handler_target(targets, raw, segments, functions):
         return named[0]
     # The function name changed, so find the unique function that still
     # contains the reviewed permission-mode tail.
-    suffix = tuple(MODE_CHECK[3:])
+    source_sha256 = hashlib.sha256(raw).hexdigest()
+    suffix = MODE_CHECK_BY_SHA256.get(source_sha256, MODE_CHECK)[3:]
     matches = []
     for start, end, name in functions:
         if end - start < 4 * len(suffix) or (end - start) % 4:
@@ -753,7 +766,7 @@ def validate_recipe_direct(case, binary, plan, recipe):
     reviewed_names = {FLAG_REGISTRAR, *APPROVAL_CALLS}
     function_names = {start: name for start, _end, name in functions
                       if name in reviewed_names}
-    return _check_recipe(plan, handler, function_names, recipe, flag)
+    return _check_recipe(raw, plan, handler, function_names, recipe, flag)
 
 
 def review_snapshot(case, binary, plan, automated=False):
@@ -772,7 +785,7 @@ def review_snapshot(case, binary, plan, automated=False):
     write_json(recipe_path, recipe)
     summary = ('Automated static review passed. Candidate requires a local behavior test.'
                if automated else
-               'Strict 1.6.2 pattern matched. Confirm the flag binding and branch entry below before applying.')
+               'Strict instruction pattern matched. Confirm the flag binding and branch entry below before applying.')
     (case / 'review.md').write_text(
         '# Fast patch review\n\nSHA256: `' + recipe['expected_sha256'] + '`\n\n'
         + summary + ' x16 is overwritten before any later read. The patcher separately '
@@ -956,7 +969,7 @@ def apply(case, reviewed, full_tests):
     require(sha(target) == recipe['expected_sha256'] == plan['sha256'], 'Target version changed; prepare again')
     for key in ('flag_binding_verified', 'approve_branch_verified', 'x16_dead_verified'):
         recipe['review'][key] = True
-    recipe['review']['note'] = 'Strict 1.6.2 pattern matched; operator reviewed review.md before apply.'
+    recipe['review']['note'] = 'Strict instruction pattern matched; operator reviewed review.md before apply.'
     recipe_path = case / 'recipe.fast.json'
     write_json(recipe_path, recipe)
     # Each retry gets fresh output/logs; no existing patch evidence is overwritten.
